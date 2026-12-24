@@ -1,0 +1,279 @@
+--- a/src/FxePet/App.xaml.cs
++++ b/src/FxePet/App.xaml.cs
+@@ -23,11 +23,12 @@
+     {
+         base.OnStartup(e);
+ 
+-        _singleInstanceMutex = new Mutex(true, "Local\\pukeygoddess_pet_SingleInstance_Mutex", out bool createdNew);
++        // Only existence matters; a second instance never owns the mutex.
++        _singleInstanceMutex = new Mutex(false, "Local\\pukeygoddess_pet_Tap_SingleInstance", out bool createdNew);
+         if (!createdNew)
+         {
+             System.Windows.MessageBox.Show(
+-                "pukeygoddess-pet 已经在运行了，可以在右下角系统托盘图标里找到她哦~",
++                "按压版已在运行，请在右下角托盘找到 pukeygoddess-pet Tap。",
+                 "pukeygoddess-pet",
+                 MessageBoxButton.OK,
+                 MessageBoxImage.Information);
+@@ -172,7 +173,6 @@
+         _controller?.Dispose();
+         _beatSyncEngine?.Dispose();
+         _audioSessionFilter?.Dispose();
+-        _singleInstanceMutex?.ReleaseMutex();
+         _singleInstanceMutex?.Dispose();
+         base.OnExit(e);
+     }
+--- a/src/FxePet/Core/AppSettings.cs
++++ b/src/FxePet/Core/AppSettings.cs
+@@ -25,6 +25,8 @@
+     public bool MultiMonitorCrawlEnabled { get; set; } = false;
+     public CrawlBoundaryMode BoundaryMode { get; set; } = CrawlBoundaryMode.AllWindowsOuterEmpty;
+     public bool ClickThrough { get; set; } = false;
++    public bool TapBounce { get; set; } = true;
++    public bool TapSound { get; set; } = true;
+     public bool HideOnFullscreen { get; set; } = true;
+     public bool LiveCaptureEnabled { get; set; } = false;
+     public bool RandomTurnaround { get; set; } = true;
+@@ -51,12 +53,12 @@
+ 
+     private static readonly string SettingsDir = Path.Combine(
+         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-        "pukeygoddess-pet");
++        "pukeygoddess-pet-tap");
+ 
+     private static readonly string SettingsPath = Path.Combine(SettingsDir, "settings.json");
+ 
+     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+-    private const string RunValueName = "pukeygoddess-pet";
++    private const string RunValueName = "pukeygoddess-pet-tap";
+ 
+     public static AppSettings Load()
+     {
+--- a/src/FxePet/Core/PetController.cs
++++ b/src/FxePet/Core/PetController.cs
+@@ -426,8 +426,46 @@
+         StateChanged?.Invoke();
+     }
+ 
++    public bool CanTap => State is PetState.Crawling or PetState.MusicDancing or PetState.Dizzy or PetState.Startup;
++    private bool _tapHeld;
++    private double _tapTime = 1;
++    private double _tapStart, _tapAmount;
++
++    public void BeginTap()
++    {
++        if (!CanTap || !_settings.TapBounce) return;
++        _tapHeld = true;
++        _tapStart = _tapAmount;
++        _tapTime = 0;
++    }
++
++    public void CancelTap()
++    {
++        _tapHeld = false;
++        _tapTime = 1;
++        _tapAmount = 0;
++    }
++
++    private double TickTap(double dt)
++    {
++        if (!CanTap || !_settings.TapBounce) CancelTap();
++        if (_tapTime >= 0.36) return 0;
++        _tapTime += Math.Clamp(dt, 0, 0.04);
++        if (_tapHeld) _tapTime = Math.Min(_tapTime, 0.08);
++        static double Ease(double x) => (1 - Math.Cos(Math.PI * x)) / 2;
++        return _tapTime switch
++        {
++            < 0.08 => _tapStart + (1 - _tapStart) * Ease(_tapTime / 0.08),
++            < 0.20 => 1 - 1.28 * Ease((_tapTime - 0.08) / 0.12),
++            < 0.29 => -0.28 + 0.40 * Ease((_tapTime - 0.20) / 0.09),
++            < 0.36 => 0.12 * (1 - Ease((_tapTime - 0.29) / 0.07)),
++            _ => 0
++        };
++    }
++
+     public bool HandleSingleClick()
+     {
++        _tapHeld = false;
+         if (State == PetState.Thirsty)
+         {
+             TriggerDrinkTogether();
+@@ -713,6 +751,7 @@
+             ? Math.Clamp(_settings.CrawlBottomCropPercent / 100.0, 0.0, 0.60)
+             : 0.0;
+ 
++        _tapAmount = TickTap(dt);
+         return new PetRenderSnapshot
+         {
+             AnchorX = _renderAnchorX,
+@@ -725,8 +764,8 @@
+             Opacity = Math.Clamp(_settings.PetOpacityPercent / 100.0, 0.15, 1.0),
+             RotationDeg = _visualRotationDeg,
+             FlipHorizontal = flipH,
+-            SquashX = _squashX,
+-            SquashY = _squashY,
++            SquashX = _squashX * (1 + 0.14 * _tapAmount),
++            SquashY = _squashY * (1 - 0.32 * _tapAmount),
+             CornerMask = _activeCornerMask,
+             ActiveClipId = _activeClipId,
+             FrameIndex = _activeClipId != null ? _clipFrameIndex : _crawlFrameIndex,
+--- a/src/FxePet/FxePet.csproj
++++ b/src/FxePet/FxePet.csproj
+@@ -9,12 +9,13 @@
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+     <ApplicationManifest>app.manifest</ApplicationManifest>
+     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+-    <AssemblyName>pukeygoddess-pet</AssemblyName>
++    <AssemblyName>pukeygoddess-pet-tap</AssemblyName>
+     <RootNamespace>FxePet</RootNamespace>
+     <Version>1.6.1</Version>
+   </PropertyGroup>
+ 
+   <ItemGroup>
++    <EmbeddedResource Include="click.wav" LogicalName="Tap.Default.wav" Condition="Exists('click.wav')" />
+     <Resource Include="Assets\frame_0.png" />
+     <Resource Include="Assets\frame_1.png" />
+     <Resource Include="Assets\frame_2.png" />
+--- a/src/FxePet/UI/PetWindow.xaml.cs
++++ b/src/FxePet/UI/PetWindow.xaml.cs
+@@ -186,7 +186,8 @@
+             _dragStarted = false;
+             _mouseDownX = pt.X;
+             _mouseDownY = pt.Y;
+-            CaptureMouse();
++            if (!CaptureMouse()) { _mouseDown = false; return; }
++            _controller.BeginTap();
+             e.Handled = true;
+         }
+     }
+@@ -205,6 +206,7 @@
+                 if (dx * dx + dy * dy >= dragThresholdSq)
+                 {
+                     _dragStarted = true;
++                    _controller.CancelTap();
+                     _controller.BeginDrag(pt.X, pt.Y);
+                 }
+             }
+@@ -244,9 +246,41 @@
+                 _controller.EndDrag(pt.X, pt.Y);
+             }
+         }
+-        else if (allowClick)
+-        {
+-            _controller.HandleSingleClick();
++        else if (allowClick && !_settings.ClickThrough && _controller.State != PetState.Closing)
++        {
++            if (_controller.HandleSingleClick() || !_controller.CanTap) return;
++            if (_settings.TapSound) PlayClickSound();
++        }
++        else _controller.CancelTap();
++    }
++
++    private System.Media.SoundPlayer? _clickPlayer;
++    private bool _useDefault;
++
++    private void PlayClickSound()
++    {
++        try
++        {
++            if (_clickPlayer == null)
++            {
++                string path = System.IO.Path.Combine(AppContext.BaseDirectory, "click.wav");
++                _useDefault |= !System.IO.File.Exists(path);
++                var stream = _useDefault
++                    ? typeof(PetWindow).Assembly.GetManifestResourceStream("Tap.Default.wav")
++                    : new System.IO.MemoryStream(System.IO.File.ReadAllBytes(path));
++                if (stream == null) return;
++                _clickPlayer = new System.Media.SoundPlayer(stream);
++                _clickPlayer.Load();
++            }
++            _clickPlayer.Play();
++        }
++        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or
++            ArgumentException or UnauthorizedAccessException or TimeoutException or System.ComponentModel.Win32Exception)
++        {
++            Debug.WriteLine(ex.Message);
++            _clickPlayer?.Dispose();
++            _clickPlayer = null;
++            if (!_useDefault) { _useDefault = true; PlayClickSound(); }
+         }
+     }
+ 
+@@ -277,6 +311,7 @@
+             CompositionTarget.Rendering -= OnFrameTick;
+             _renderingHooked = false;
+         }
++        _clickPlayer?.Dispose();
+         base.OnClosed(e);
+     }
+ }
+--- a/src/FxePet/UI/SettingsWindow.xaml
++++ b/src/FxePet/UI/SettingsWindow.xaml
+@@ -2,7 +2,7 @@
+         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+         xmlns:controls="clr-namespace:FxePet.UI.Controls"
+-        Title="pukeygoddess-pet - 设置"
++        Title="pukeygoddess-pet Tap - 设置"
+         Width="444"
+         MaxHeight="740"
+         SizeToContent="Height"
+@@ -587,6 +587,10 @@
+                 <!-- Tab 3: System & Updates -->
+                 <TabItem Header="系统与更新" Style="{StaticResource DarkPinkTabItemStyle}">
+                     <StackPanel>
++                        <StackPanel Orientation="Horizontal">
++                            <CheckBox x:Name="TapBounceCheck" Content="单击按压回弹" Click="OnOptionToggled" />
++                            <CheckBox x:Name="TapSoundCheck" Content="单击音效" Margin="20,0,0,0" ToolTip="将 PCM 格式的 click.wav 放在程序旁边，重启替换内置音效。" Click="OnOptionToggled" />
++                        </StackPanel>
+                         <CheckBox x:Name="ClickThroughCheck" Content="完全鼠标穿透模式" Click="OnOptionToggled" />
+                         <CheckBox x:Name="HideFullscreenCheck" Content="全屏游戏 / 全屏视频时自动隐藏" Click="OnOptionToggled" />
+ 
+@@ -621,7 +625,7 @@
+                                     <TextBlock x:Name="VersionText" Text="当前版本：v1.6.1" Style="{StaticResource LabelStyle}" DockPanel.Dock="Left" />
+                                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                         <Button x:Name="OpenReleasesBtn" Content="Releases" Padding="8,2" FontSize="11.5" Margin="0,0,5,0" Click="OnOpenReleasesClick" />
+-                                        <Button x:Name="CheckUpdateBtn" Content="检查更新" Padding="8,2" FontSize="11.5" Click="OnCheckUpdateClick" />
++                                        <Button x:Name="CheckUpdateBtn" Content="Tap 版" IsEnabled="False" Padding="8,2" FontSize="11.5" Click="OnCheckUpdateClick" />
+                                     </StackPanel>
+                                 </DockPanel>
+ 
+--- a/src/FxePet/UI/SettingsWindow.xaml.cs
++++ b/src/FxePet/UI/SettingsWindow.xaml.cs
+@@ -193,6 +193,8 @@
+         RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
+ 
+         ClickThroughCheck.IsChecked = _settings.ClickThrough;
++        TapBounceCheck.IsChecked = _settings.TapBounce;
++        TapSoundCheck.IsChecked = _settings.TapSound;
+         ShakeDropCheck.IsChecked = _settings.ShakeDropEnabled;
+         HideFullscreenCheck.IsChecked = _settings.HideOnFullscreen;
+         LiveCaptureCheck.IsChecked = _settings.LiveCaptureEnabled;
+@@ -576,6 +578,8 @@
+         _settings.ThirstyEventEnabled = ThirstyEventCheck.IsChecked == true;
+         _settings.AlwaysHappyDrink = AlwaysHappyDrinkCheck.IsChecked == true;
+         _settings.ClickThrough = ClickThroughCheck.IsChecked == true;
++        _settings.TapBounce = TapBounceCheck.IsChecked == true;
++        _settings.TapSound = TapSoundCheck.IsChecked == true;
+         _settings.RandomTurnaround = RandomTurnCheck.IsChecked == true;
+         RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
+         _settings.ShakeDropEnabled = ShakeDropCheck.IsChecked == true;
+@@ -621,6 +625,7 @@
+         _settings.ThirstyEventEnabled = true;
+         _settings.AlwaysHappyDrink = false;
+         _settings.ClickThrough = false;
++        _settings.TapBounce = _settings.TapSound = true;
+         _settings.RandomTurnaround = true;
+         _settings.RandomTurnaroundChancePercent = 35.0;
+         _settings.ShakeDropEnabled = true;
+--- a/src/FxePet/UI/TrayManager.cs
++++ b/src/FxePet/UI/TrayManager.cs
+@@ -233,7 +233,7 @@
+             uFlags = Win32Api.NIF_MESSAGE | Win32Api.NIF_ICON | Win32Api.NIF_TIP,
+             uCallbackMessage = WmTrayIcon,
+             hIcon = _hIcon,
+-            szTip = "pukeygoddess-pet"
++            szTip = "pukeygoddess-pet Tap"
+         };
+         _trayAdded = Win32Api.Shell_NotifyIcon(Win32Api.NIM_ADD, ref data);
+     }
