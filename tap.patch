@@ -49,6 +49,84 @@
  
      public static AppSettings Load()
      {
+--- a/src/FxePet/Core/AppUpdater.cs
++++ b/src/FxePet/Core/AppUpdater.cs
+@@ -39,6 +39,75 @@
+     public const string ReleasesLatestUrl = "https://github.com/NagasakiS0y0/pukeygoddess-pet/releases/latest";
+     public const string ReleasesDownloadBaseUrl = "https://github.com/NagasakiS0y0/pukeygoddess-pet/releases/download";
+     public const string ReleasesPageUrl = "https://github.com/NagasakiS0y0/pukeygoddess-pet/releases";
++    public const string TapPageUrl = "https://github.com/atg2006/pukeygoddess-pet-tap/releases";
++    public static readonly Version UpstreamBase = new(1, 6, 1);
++
++    // Compare the two release lines independently. Never replace Tap with an upstream binary.
++    internal static string CompareRelease(Version local, Version latest) =>
++        latest > local ? $"可更新至 v{latest}" : latest == local ? $"已是最新 v{latest}" : $"本地较新（线上 v{latest}）";
++
++    public static Task<string> ProbeUpstreamAsync(CancellationToken ct) => ProbeReleaseAsync(ct, null);
++
++    private static async Task<string> ProbeReleaseAsync(CancellationToken ct, string? token)
++    {
++        bool tap = token != null;
++        try
++        {
++            using var request = new HttpRequestMessage(HttpMethod.Get, tap
++                ? "https://api.github.com/repos/atg2006/pukeygoddess-pet-tap/releases/latest"
++                : "https://api.github.com/repos/NagasakiS0y0/pukeygoddess-pet/releases/latest");
++            if (tap) request.Headers.Authorization = new("Bearer", token);
++            using var response = await RedirectProbeHttp.SendAsync(request, ct);
++            if (tap && (int)response.StatusCode is 401 or 403 or 404) return "请检查私有库权限或发布状态";
++            response.EnsureSuccessStatusCode();
++            using var json = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
++            var tag = json.RootElement.GetProperty("tag_name").GetString();
++            if (Version.TryParse(tag?.TrimStart('v', 'V'), out var version))
++                return CompareRelease(tap ? CurrentVersion : UpstreamBase, version);
++        }
++        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException) { }
++        return "查询失败，请打开发布页";
++    }
++
++    public static async Task<string> ProbeTapAsync(CancellationToken ct)
++    {
++        // Resolve the existing Git login only for this explicit check. Do not cache the
++        // token or set a default Authorization header on the shared HTTP client.
++        var git = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
++            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs") }
++            .Select(dir => Path.Combine(dir, "Git", "cmd", "git.exe")).FirstOrDefault(File.Exists);
++        if (git == null) return "需要 Git for Windows，或打开 Tap 发布页";
++        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
++        timeout.CancelAfter(TimeSpan.FromSeconds(16));
++        var info = new ProcessStartInfo(git, "-c credential.interactive=false credential fill")
++        {
++            WorkingDirectory = Path.GetDirectoryName(git)!, CreateNoWindow = true,
++            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
++        };
++        info.Environment["GIT_TERMINAL_PROMPT"] = "0";
++        info.Environment["GCM_INTERACTIVE"] = "never";
++        using var process = new Process { StartInfo = info };
++        try
++        {
++            process.Start();
++            await process.StandardInput.WriteAsync("protocol=https\nhost=github.com\nusername=x-access-token\npath=atg2006/pukeygoddess-pet-tap.git\n\n");
++            process.StandardInput.Close();
++            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
++            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
++            await process.WaitForExitAsync(timeout.Token);
++            await stderr;
++            var password = (await stdout).Split('\n').FirstOrDefault(line => line.StartsWith("password=", StringComparison.Ordinal));
++            if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(password?[9..])) return "请先用 Git 登录私有库";
++            return await ProbeReleaseAsync(timeout.Token, password[9..].TrimEnd('\r'));
++        }
++        catch (OperationCanceledException)
++        {
++            try { process.Kill(entireProcessTree: true); } catch (Exception) { }
++            return "查询超时，请打开 Tap 发布页";
++        }
++        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
++        { return "无法调用 Git，请打开 Tap 发布页"; }
++    }
+ 
+     private static readonly HashSet<string> AllowedReleaseHosts = new(StringComparer.OrdinalIgnoreCase)
+     {
 --- a/src/FxePet/Core/PetController.cs
 +++ b/src/FxePet/Core/PetController.cs
 @@ -426,8 +426,46 @@
@@ -126,7 +204,8 @@
 -    <AssemblyName>pukeygoddess-pet</AssemblyName>
 +    <AssemblyName>pukeygoddess-pet-tap</AssemblyName>
      <RootNamespace>FxePet</RootNamespace>
-     <Version>1.6.1</Version>
+-    <Version>1.6.1</Version>
++    <Version>1.6.2</Version>
    </PropertyGroup>
  
    <ItemGroup>
@@ -229,18 +308,63 @@
                          <CheckBox x:Name="ClickThroughCheck" Content="完全鼠标穿透模式" Click="OnOptionToggled" />
                          <CheckBox x:Name="HideFullscreenCheck" Content="全屏游戏 / 全屏视频时自动隐藏" Click="OnOptionToggled" />
  
-@@ -621,7 +625,7 @@
-                                     <TextBlock x:Name="VersionText" Text="当前版本：v1.6.1" Style="{StaticResource LabelStyle}" DockPanel.Dock="Left" />
-                                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-                                         <Button x:Name="OpenReleasesBtn" Content="Releases" Padding="8,2" FontSize="11.5" Margin="0,0,5,0" Click="OnOpenReleasesClick" />
+@@ -617,24 +621,19 @@
+                         <!-- Version & In-App GitHub Updater -->
+                         <Border Background="#1B1B23" CornerRadius="6" Padding="10,8" Margin="0,12,0,0">
+                             <StackPanel>
+-                                <DockPanel LastChildFill="False">
+-                                    <TextBlock x:Name="VersionText" Text="当前版本：v1.6.1" Style="{StaticResource LabelStyle}" DockPanel.Dock="Left" />
+-                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+-                                        <Button x:Name="OpenReleasesBtn" Content="Releases" Padding="8,2" FontSize="11.5" Margin="0,0,5,0" Click="OnOpenReleasesClick" />
 -                                        <Button x:Name="CheckUpdateBtn" Content="检查更新" Padding="8,2" FontSize="11.5" Click="OnCheckUpdateClick" />
-+                                        <Button x:Name="CheckUpdateBtn" Content="Tap 版" IsEnabled="False" Padding="8,2" FontSize="11.5" Click="OnCheckUpdateClick" />
-                                     </StackPanel>
+-                                    </StackPanel>
++                                <DockPanel>
++                                    <Button x:Name="CheckUpdateBtn" DockPanel.Dock="Right" Content="检查更新" Padding="9,3" Click="OnCheckUpdateClick" ToolTip="同时检查 Tap 和原版。私有库使用本机 Git 登录。" />
++                                    <TextBlock x:Name="VersionText" VerticalAlignment="Center" Style="{StaticResource LabelStyle}" />
                                  </DockPanel>
- 
+-
+-                                <StackPanel x:Name="UpdateStatusPanel" Visibility="Collapsed" Margin="0,7,0,0">
+-                                    <TextBlock x:Name="UpdateStatusText" Text="" Style="{StaticResource LabelStyle}" TextWrapping="Wrap" FontSize="12" Foreground="#DCDCE4" />
+-                                    <Grid x:Name="UpdateProgressRow" Visibility="Collapsed" Margin="0,6,0,0">
+-                                        <Border Height="5" CornerRadius="2.5" Background="#343444" />
+-                                        <Border x:Name="UpdateProgressFill" Height="5" CornerRadius="2.5" Background="#D96B8C" HorizontalAlignment="Left" Width="0" />
+-                                    </Grid>
+-                                    <StackPanel x:Name="UpdateActionRow" Orientation="Horizontal" HorizontalAlignment="Right" Visibility="Collapsed" Margin="0,7,0,0">
+-                                        <Button x:Name="DownloadUpdateBtn" Content="下载并更新" Padding="10,3" FontSize="12"
+-                                                Background="#D96B8C" BorderBrush="#F08AA9" Click="OnDownloadUpdateClick" />
+-                                    </StackPanel>
++                                <StackPanel Margin="0,8,0,0">
++                                    <DockPanel>
++                                        <Button Content="Tap 发布页" DockPanel.Dock="Right" Padding="6,2" Width="84" Click="OnOpenTapClick" />
++                                        <TextBlock x:Name="TapStatus" Text="Tap · 未检查" TextWrapping="Wrap" FontSize="12" Foreground="#DCDCE4" VerticalAlignment="Center" />
++                                    </DockPanel>
++                                    <DockPanel Margin="0,5,0,0">
++                                        <Button Content="原版发布页" DockPanel.Dock="Right" Padding="6,2" Width="84" Click="OnOpenReleasesClick" />
++                                        <TextBlock x:Name="OfficialStatus" Text="原版 · 未检查" TextWrapping="Wrap" FontSize="12" Foreground="#DCDCE4" VerticalAlignment="Center" />
++                                    </DockPanel>
+                                 </StackPanel>
+                             </StackPanel>
+                         </Border>
 --- a/src/FxePet/UI/SettingsWindow.xaml.cs
 +++ b/src/FxePet/UI/SettingsWindow.xaml.cs
-@@ -193,6 +193,8 @@
+@@ -20,7 +20,6 @@
+     private readonly DispatcherTimer _bpmRefreshTimer;
+     private readonly DispatcherTimer _debouncedSaveTimer;
+     private CancellationTokenSource? _updateCts;
+-    private UpdateCheckResult? _latestUpdateResult;
+ 
+     private static int _selectedTabIndex;
+ 
+@@ -83,7 +82,7 @@
+             _updateCts?.Dispose();
+             FlushPendingSave();
+         };
+-        VersionText.Text = $"当前版本：{AppUpdater.CurrentVersionTag}";
++        VersionText.Text = $"Tap {AppUpdater.CurrentVersionTag}   ·   基于原版 v{AppUpdater.UpstreamBase}";
+         UpdateLiveBpmText();
+     }
+ 
+@@ -193,6 +192,8 @@
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
  
          ClickThroughCheck.IsChecked = _settings.ClickThrough;
@@ -249,7 +373,7 @@
          ShakeDropCheck.IsChecked = _settings.ShakeDropEnabled;
          HideFullscreenCheck.IsChecked = _settings.HideOnFullscreen;
          LiveCaptureCheck.IsChecked = _settings.LiveCaptureEnabled;
-@@ -576,6 +578,8 @@
+@@ -576,6 +577,8 @@
          _settings.ThirstyEventEnabled = ThirstyEventCheck.IsChecked == true;
          _settings.AlwaysHappyDrink = AlwaysHappyDrinkCheck.IsChecked == true;
          _settings.ClickThrough = ClickThroughCheck.IsChecked == true;
@@ -258,7 +382,7 @@
          _settings.RandomTurnaround = RandomTurnCheck.IsChecked == true;
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
          _settings.ShakeDropEnabled = ShakeDropCheck.IsChecked == true;
-@@ -621,6 +625,7 @@
+@@ -621,6 +624,7 @@
          _settings.ThirstyEventEnabled = true;
          _settings.AlwaysHappyDrink = false;
          _settings.ClickThrough = false;
@@ -266,14 +390,193 @@
          _settings.RandomTurnaround = true;
          _settings.RandomTurnaroundChancePercent = 35.0;
          _settings.ShakeDropEnabled = true;
+@@ -637,97 +641,30 @@
+         _onSettingsChanged();
+     }
+ 
+-    private void OnOpenReleasesClick(object sender, RoutedEventArgs e)
+-    {
+-        AppUpdater.OpenReleasesPage(_latestUpdateResult?.ReleaseUrl);
+-    }
++    private void OnOpenReleasesClick(object sender, RoutedEventArgs e) => AppUpdater.OpenReleasesPage();
++    private void OnOpenTapClick(object sender, RoutedEventArgs e) => AppUpdater.OpenReleasesPage(AppUpdater.TapPageUrl);
+ 
+     private async void OnCheckUpdateClick(object sender, RoutedEventArgs e)
+     {
+         _updateCts?.Cancel();
+         _updateCts?.Dispose();
+         _updateCts = new CancellationTokenSource();
+-
++        var ct = _updateCts.Token;
+         CheckUpdateBtn.IsEnabled = false;
+-        CheckUpdateBtn.Content = "检查中...";
+-        UpdateStatusPanel.Visibility = Visibility.Visible;
+-        UpdateProgressRow.Visibility = Visibility.Collapsed;
+-        UpdateActionRow.Visibility = Visibility.Collapsed;
+-        UpdateStatusText.Text = "正在连接 GitHub Releases...";
+-
+-        var result = await AppUpdater.CheckForUpdateAsync(_updateCts.Token);
+-        _latestUpdateResult = result;
+-
++        CheckUpdateBtn.Content = "检查中…";
++        async Task ShowResult(TextBlock label, string name, Func<CancellationToken, Task<string>> probe)
++        {
++            label.Text = name + " · 检查中…";
++            string result;
++            try { result = await probe(ct); }
++            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); result = "检查失败，请打开发布页"; }
++            if (!ct.IsCancellationRequested) label.Text = name + " · " + result;
++        }
++        await Task.WhenAll(ShowResult(OfficialStatus, "原版", AppUpdater.ProbeUpstreamAsync),
++                           ShowResult(TapStatus, "Tap", AppUpdater.ProbeTapAsync));
++        if (ct.IsCancellationRequested) return;
+         CheckUpdateBtn.IsEnabled = true;
+         CheckUpdateBtn.Content = "检查更新";
+-
+-        if (!result.Success)
+-        {
+-            UpdateStatusText.Text = result.ErrorMessage ?? "检查更新失败，请点击 Releases 手动查看。";
+-            return;
+-        }
+-
+-        if (!result.HasUpdate)
+-        {
+-            UpdateStatusText.Text = $"已是最新版本（GitHub 最新：{result.LatestTag}）";
+-            return;
+-        }
+-
+-        string sizeStr = result.AssetSizeBytes > 0
+-            ? $"（约 {result.AssetSizeBytes / 1024.0 / 1024.0:0.0} MB）"
+-            : string.Empty;
+-        string editionStr = result.IsStandaloneEdition ? "standalone 独立版" : "轻量版";
+-        UpdateStatusText.Text = $"发现新版本 {result.LatestTag} · 将匹配{editionStr}{sizeStr}";
+-
+-        if (!string.IsNullOrWhiteSpace(result.DownloadUrl))
+-        {
+-            DownloadUpdateBtn.IsEnabled = true;
+-            DownloadUpdateBtn.Content = "下载并更新";
+-            UpdateActionRow.Visibility = Visibility.Visible;
+-        }
+-    }
+-
+-    private async void OnDownloadUpdateClick(object sender, RoutedEventArgs e)
+-    {
+-        if (_latestUpdateResult == null) return;
+-
+-        _updateCts?.Cancel();
+-        _updateCts?.Dispose();
+-        _updateCts = new CancellationTokenSource();
+-
+-        CheckUpdateBtn.IsEnabled = false;
+-        DownloadUpdateBtn.IsEnabled = false;
+-        DownloadUpdateBtn.Content = "下载中...";
+-        UpdateProgressRow.Visibility = Visibility.Visible;
+-        UpdateProgressFill.Width = 0;
+-
+-        var progress = new Progress<double>(ratio =>
+-        {
+-            double trackWidth = UpdateProgressRow.ActualWidth > 10 ? UpdateProgressRow.ActualWidth : 300;
+-            UpdateProgressFill.Width = trackWidth * Math.Clamp(ratio, 0.0, 1.0);
+-            UpdateStatusText.Text = $"正在下载 {_latestUpdateResult.LatestTag} ... {ratio:P0}";
+-        });
+-
+-        var outcome = await AppUpdater.DownloadAndApplyUpdateAsync(
+-            _latestUpdateResult,
+-            progress,
+-            requestImmediateShutdown: () => Dispatcher.BeginInvoke(_onImmediateShutdown),
+-            _updateCts.Token);
+-
+-        if (!outcome.Success)
+-        {
+-            CheckUpdateBtn.IsEnabled = true;
+-            DownloadUpdateBtn.IsEnabled = true;
+-            DownloadUpdateBtn.Content = "重试下载";
+-            UpdateStatusText.Text = outcome.ErrorMessage ?? "下载失败，请点击 Releases 手动下载。";
+-        }
+-        else if (!outcome.RestartingToApply)
+-        {
+-            CheckUpdateBtn.IsEnabled = true;
+-            DownloadUpdateBtn.IsEnabled = false;
+-            DownloadUpdateBtn.Content = "已下载";
+-            UpdateStatusText.Text = $"已下载到：{outcome.SavedFilePath}";
+-        }
+     }
+ 
+     private void OnCloseClick(object sender, RoutedEventArgs e)
 --- a/src/FxePet/UI/TrayManager.cs
 +++ b/src/FxePet/UI/TrayManager.cs
-@@ -233,7 +233,7 @@
+@@ -34,6 +34,7 @@
+     private IntPtr _popupHwnd;
+     private bool _ownsIcon;
+     private bool _trayAdded;
++    private readonly System.Windows.Threading.DispatcherTimer _trayTimer = new();
+ 
+     private readonly ContextMenu _menu;
+     private readonly MenuItem _drinkItem;
+@@ -184,6 +185,7 @@
+         _menu.Items.Add(_clickThroughItem);
+         _menu.Items.Add(new Separator());
+         _menu.Items.Add(settingsItem);
++        _menu.Items.Add(CreateMenuItem("恢复托盘图标", RestoreTrayIcon));
+         _menu.Items.Add(exitItem);
+ 
+         _menu.Opened += (_, _) =>
+@@ -198,7 +200,7 @@
+ 
+         // Off-screen 1x1 WS_EX_TOOLWINDOW host: invisible to taskbar/Alt+Tab, yet can hold real
+         // Win32 foreground activation so WPF ContextMenu stays open and dismisses cleanly on outside clicks.
+-        var hwParams = new HwndSourceParameters("FxePetTrayHost")
++        var hwParams = new HwndSourceParameters("FxePetTapTrayHost")
+         {
+             PositionX = -32000,
+             PositionY = -32000,
+@@ -212,7 +214,9 @@
+         _taskbarCreatedMsg = Win32Api.RegisterWindowMessage("TaskbarCreated");
+ 
+         (_hIcon, _ownsIcon) = LoadTrayIconHandle();
++        _trayTimer.Tick += OnTrayTimer;
+         AddTrayIcon();
++        _trayTimer.Start();
+         SyncMenuStates();
+     }
+ 
+@@ -221,6 +225,14 @@
+         var item = new MenuItem { Header = header };
+         item.Click += (_, _) => onClick();
+         return item;
++    }
++
++    private void OnTrayTimer(object? sender, EventArgs e) => AddTrayIcon();
++
++    private void RestoreTrayIcon()
++    {
++        RemoveTrayIcon();
++        AddTrayIcon();
+     }
+ 
+     private void AddTrayIcon()
+@@ -233,9 +245,13 @@
              uFlags = Win32Api.NIF_MESSAGE | Win32Api.NIF_ICON | Win32Api.NIF_TIP,
              uCallbackMessage = WmTrayIcon,
              hIcon = _hIcon,
 -            szTip = "pukeygoddess-pet"
 +            szTip = "pukeygoddess-pet Tap"
          };
-         _trayAdded = Win32Api.Shell_NotifyIcon(Win32Api.NIM_ADD, ref data);
+-        _trayAdded = Win32Api.Shell_NotifyIcon(Win32Api.NIM_ADD, ref data);
++        // Explorer can lose its icon table even without a TaskbarCreated broadcast.
++        // MODIFY doubles as a liveness probe and avoids registering duplicate icons.
++        _trayAdded = Win32Api.Shell_NotifyIcon(Win32Api.NIM_MODIFY, ref data)
++            || Win32Api.Shell_NotifyIcon(Win32Api.NIM_ADD, ref data);
++        _trayTimer.Interval = TimeSpan.FromSeconds(_trayAdded ? 30 : 2);
      }
+ 
+     private void RemoveTrayIcon()
+@@ -412,6 +428,8 @@
+ 
+     public void Dispose()
+     {
++        _trayTimer.Stop();
++        _trayTimer.Tick -= OnTrayTimer;
+         _menu.IsOpen = false;
+         RemoveTrayIcon();
+         _trayHwndSource.RemoveHook(TrayWndProc);
