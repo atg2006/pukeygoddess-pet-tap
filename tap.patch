@@ -23,18 +23,46 @@
          _singleInstanceMutex?.Dispose();
          base.OnExit(e);
      }
+--- a/src/FxePet/Assets/Clips/clips.json
++++ b/src/FxePet/Assets/Clips/clips.json
+@@ -55,6 +55,8 @@
+   "thirsty": {
+     "id": "thirsty",
+     "category": "thirsty",
++    "beatsPerCycle": 1,
++    "accentFrameIndex": 6,
+     "frameWidth": 238,
+     "frameHeight": 212,
+     "cols": 8,
+@@ -421,4 +423,4 @@
+     "beatsPerCycle": 1,
+     "accentFrameIndex": 0
+   }
+-}
+\ No newline at end of file
++}
 --- a/src/FxePet/Core/AppSettings.cs
 +++ b/src/FxePet/Core/AppSettings.cs
-@@ -25,6 +25,8 @@
+@@ -25,6 +25,9 @@
      public bool MultiMonitorCrawlEnabled { get; set; } = false;
      public CrawlBoundaryMode BoundaryMode { get; set; } = CrawlBoundaryMode.AllWindowsOuterEmpty;
      public bool ClickThrough { get; set; } = false;
 +    public bool TapBounce { get; set; } = true;
 +    public bool TapSound { get; set; } = true;
++    public bool DarlingVoice { get; set; } = true;
      public bool HideOnFullscreen { get; set; } = true;
      public bool LiveCaptureEnabled { get; set; } = false;
      public bool RandomTurnaround { get; set; } = true;
-@@ -51,12 +53,12 @@
+@@ -36,6 +39,8 @@
+     // New event settings
+     public bool MusicDanceEnabled { get; set; } = true;
+     public bool BpmSyncEnabled { get; set; } = true;
++    public bool ThirstyBeatSync { get; set; } = true;
++    public double BeatOffsetMs { get; set; }
+     public bool AudioWhitelistEnabled { get; set; } = false;
+     public List<string> AudioWhitelistApps { get; set; } = CreateDefaultAudioWhitelist();
+     public bool ThirstyEventEnabled { get; set; } = true;
+@@ -51,12 +56,12 @@
  
      private static readonly string SettingsDir = Path.Combine(
          Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -49,6 +77,14 @@
  
      public static AppSettings Load()
      {
+@@ -132,6 +137,7 @@
+         WriggleAmplitudePercent = Math.Clamp(WriggleAmplitudePercent, 10.0, 100.0);
+         WriggleFrequencyHz = Math.Clamp(WriggleFrequencyHz, 0.5, 5.0);
+         RandomTurnaroundChancePercent = Math.Clamp(RandomTurnaroundChancePercent, 0.0, 100.0);
++        BeatOffsetMs = Math.Clamp(BeatOffsetMs, -300, 300);
+         ThirstyMinMinutes = Math.Clamp(ThirstyMinMinutes, 0.5, 30.0);
+         ThirstyMaxMinutes = Math.Clamp(ThirstyMaxMinutes, ThirstyMinMinutes, 60.0);
+         DrinkTier2MinCups = Math.Clamp(DrinkTier2MinCups, 1, 999);
 --- a/src/FxePet/Core/AppUpdater.cs
 +++ b/src/FxePet/Core/AppUpdater.cs
 @@ -39,6 +39,75 @@
@@ -127,9 +163,63 @@
  
      private static readonly HashSet<string> AllowedReleaseHosts = new(StringComparer.OrdinalIgnoreCase)
      {
+--- a/src/FxePet/Core/ClipLibrary.cs
++++ b/src/FxePet/Core/ClipLibrary.cs
+@@ -27,6 +27,8 @@
+     public BitmapSource[] Frames { get; }
+     private readonly double[] _cumNormEnd;
+     private readonly double _accentNormStart;
++    public double AccentCenter { get; }
++    public double CycleDurationSec { get; }
+ 
+     public LoadedClip(ClipMetadata meta, BitmapSource[] frames)
+     {
+@@ -42,11 +44,13 @@
+             totalMs += ms;
+             _cumNormEnd[i] = totalMs;
+         }
++        CycleDurationSec = totalMs / 1000.0;
+         for (int i = 0; i < n; i++)
+             _cumNormEnd[i] /= Math.Max(1.0, totalMs);
+ 
+         int accentIdx = Math.Clamp(meta.AccentFrameIndex, 0, n - 1);
+         _accentNormStart = accentIdx == 0 ? 0.0 : _cumNormEnd[accentIdx - 1];
++        AccentCenter = (_accentNormStart + _cumNormEnd[accentIdx]) / 2;
+     }
+ 
+     public double GetFrameDurationSec(int frameIndex)
 --- a/src/FxePet/Core/PetController.cs
 +++ b/src/FxePet/Core/PetController.cs
-@@ -426,8 +426,46 @@
+@@ -126,6 +126,8 @@
+     private string? _activeClipId;
+     private int _clipFrameIndex;
+     private double _clipFrameAccumSec;
++    private double _thirstSpeed = 1.0;
++    private double _thirstCorrection;
+     private bool _clipLoops;
+     private double _clipEndHoldSec;
+     private double _clipEndHoldAccumSec;
+@@ -134,6 +136,11 @@
+     // Music dancing state
+     private bool _isMusicPlaying;
+     private double _nextMusicClipSwitchSec;
++    private bool _manualThirst;
++    private double VisualBeats => LatestBeatSnapshot.TotalBeats +
++        _settings.BeatOffsetMs * LatestBeatSnapshot.EffectiveBpm / 60000.0;
++    private bool BeatReady => LatestBeatSnapshot.IsAudioActive && LatestBeatSnapshot.IsBeatLocked;
++    private bool DanceLocked => BeatReady && _settings.BpmSyncEnabled;
+     private double _lastCacheEvictSec;
+     private string? _activeAudioSourceName;
+ 
+@@ -406,6 +413,7 @@
+         _pendingThirstyOnFloor = false;
+         _thirstyStartSec = _elapsedSec;
+         StartClipState(PetState.Thirsty, "thirsty", loop: true);
++        _manualThirst = true;
+         StateChanged?.Invoke();
+     }
+ 
+@@ -426,8 +434,46 @@
          StateChanged?.Invoke();
      }
  
@@ -176,7 +266,19 @@
          if (State == PetState.Thirsty)
          {
              TriggerDrinkTogether();
-@@ -713,6 +751,7 @@
+@@ -587,10 +633,10 @@
+             lock (_bgSync) { sessionStatus = _latestAudioStatus; }
+ 
+             bool musicActive = sessionStatus.IsAudioActive;
+-            _isMusicPlaying = musicActive;
+             _activeAudioSourceName = musicActive ? sessionStatus.ActiveProcessName : null;
+             _beatSyncEngine.SetAnalysisGate(musicActive);
+             LatestBeatSnapshot = _beatSyncEngine.GetSnapshot();
++            _isMusicPlaying = musicActive;
+         }
+         else
+         {
+@@ -713,6 +759,7 @@
              ? Math.Clamp(_settings.CrawlBottomCropPercent / 100.0, 0.0, 0.60)
              : 0.0;
  
@@ -184,7 +286,7 @@
          return new PetRenderSnapshot
          {
              AnchorX = _renderAnchorX,
-@@ -725,8 +764,8 @@
+@@ -725,8 +772,8 @@
              Opacity = Math.Clamp(_settings.PetOpacityPercent / 100.0, 0.15, 1.0),
              RotationDeg = _visualRotationDeg,
              FlipHorizontal = flipH,
@@ -195,9 +297,102 @@
              CornerMask = _activeCornerMask,
              ActiveClipId = _activeClipId,
              FrameIndex = _activeClipId != null ? _clipFrameIndex : _crawlFrameIndex,
+@@ -737,6 +784,31 @@
+         };
+     }
+ 
++    private bool SyncThirst => _settings.ThirstyBeatSync && BeatReady && LatestBeatSnapshot.EffectiveBpm > 0;
++
++    private double AdvanceThirstClock(LoadedClip clip, double dt)
++    {
++        if (!SyncThirst) _thirstCorrection = 0;
++        double target = SyncThirst
++            ? LatestBeatSnapshot.EffectiveBpm * clip.CycleDurationSec / (60.0 * clip.Meta.BeatsPerCycle) * (1 + _thirstCorrection)
++            : 1.0;
++        // One 1-second cycle per beat at 60–180 BPM, with 10% headroom for phase correction.
++        target = Math.Clamp(target, 0.9, 3.3);
++        _thirstSpeed += (target - _thirstSpeed) * (1 - Math.Exp(-dt / 0.22));
++        if (Math.Abs(target - _thirstSpeed) < 0.001) _thirstSpeed = target;
++        return dt * _thirstSpeed;
++    }
++
++    private void CalibrateThirstCycle(LoadedClip clip)
++    {
++        // The beat clock and the clip's fractional carry both refer to the end of this tick.
++        // Correct only the next cycle's speed. Never seek, reset the carry or reverse a pose.
++        double desired = VisualBeats / clip.Meta.BeatsPerCycle + clip.AccentCenter;
++        double error = desired - _clipFrameAccumSec / clip.CycleDurationSec;
++        error -= Math.Round(error);
++        _thirstCorrection = Math.Clamp(error * 0.65, -0.10, 0.10);
++    }
++
+     private void TickActiveClip(double dt)
+     {
+         if (_activeClipId == null) return;
+@@ -747,12 +819,10 @@
+             return;
+         }
+ 
+-        // When dancing to music with BPM sync enabled & locked, drive frames directly from the PLL beat phase!
+-        if (State == PetState.MusicDancing &&
+-            _settings.BpmSyncEnabled &&
+-            LatestBeatSnapshot.IsBeatLocked)
+-        {
+-            _clipFrameIndex = clip.SampleFrameAtBeat(LatestBeatSnapshot.TotalBeats);
++        if (State == PetState.MusicDancing && DanceLocked)
++        {
++            _clipFrameIndex = clip.SampleFrameAtBeat(VisualBeats);
++            _clipFrameAccumSec = 0;
+             return;
+         }
+ 
+@@ -767,7 +837,7 @@
+             return;
+         }
+ 
+-        _clipFrameAccumSec += dt;
++        _clipFrameAccumSec += State == PetState.Thirsty ? AdvanceThirstClock(clip, dt) : dt;
+         double frameDur = clip.GetFrameDurationSec(_clipFrameIndex);
+         while (_clipFrameAccumSec >= frameDur)
+         {
+@@ -779,6 +849,7 @@
+                 if (_clipLoops)
+                 {
+                     _clipFrameIndex = 0;
++                    if (State == PetState.Thirsty && SyncThirst) CalibrateThirstCycle(clip);
+                 }
+                 else
+                 {
+@@ -901,6 +972,7 @@
+             string nextClip = PickRandomMusicClip(excludeCurrent: true);
+             double edgeRot = _currentSegment?.RotationDegrees ?? _targetRotationDeg;
+             StartClipState(PetState.MusicDancing, nextClip, loop: true, targetRotationDeg: edgeRot);
++            if (DanceLocked) TickActiveClip(0);
+             _nextMusicClipSwitchSec = _elapsedSec + 5.5 + _rng.NextDouble() * 5.5;
+         }
+     }
+@@ -909,7 +981,7 @@
+     {
+         _visualRotationDeg = SlewAngle(_visualRotationDeg, 0.0, 720.0 * dt);
+ 
+-        if (!_settings.ThirstyEventEnabled || (_elapsedSec - _thirstyStartSec) >= ThirstyTimeoutSec)
++        if ((!_manualThirst && !_settings.ThirstyEventEnabled) || (_elapsedSec - _thirstyStartSec) >= ThirstyTimeoutSec)
+         {
+             ScheduleNextThirsty();
+             if (_settings.MusicDanceEnabled && _isMusicPlaying)
+@@ -947,6 +1019,9 @@
+         double targetRotationDeg = 0.0)
+     {
+         State = newState;
++        _manualThirst = false;
++        _thirstSpeed = 1.0;
++        _thirstCorrection = 0;
+         _activeClipId = clipId;
+         _clipFrameIndex = 0;
+         _clipFrameAccumSec = 0;
 --- a/src/FxePet/FxePet.csproj
 +++ b/src/FxePet/FxePet.csproj
-@@ -9,12 +9,13 @@
+@@ -9,12 +9,14 @@
      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
      <ApplicationManifest>app.manifest</ApplicationManifest>
      <ApplicationIcon>Assets\app.ico</ApplicationIcon>
@@ -205,14 +400,841 @@
 +    <AssemblyName>pukeygoddess-pet-tap</AssemblyName>
      <RootNamespace>FxePet</RootNamespace>
 -    <Version>1.6.1</Version>
-+    <Version>1.6.2</Version>
++    <Version>1.7.3</Version>
    </PropertyGroup>
  
    <ItemGroup>
 +    <EmbeddedResource Include="click.wav" LogicalName="Tap.Default.wav" Condition="Exists('click.wav')" />
++    <EmbeddedResource Include="darling.wav" LogicalName="Tap.Darling.wav" Condition="Exists('darling.wav')" />
      <Resource Include="Assets\frame_0.png" />
      <Resource Include="Assets\frame_1.png" />
      <Resource Include="Assets\frame_2.png" />
+--- a/src/FxePet/Native/AudioSessionFilter.cs
++++ b/src/FxePet/Native/AudioSessionFilter.cs
+@@ -171,9 +171,9 @@
+         if (maxPeak >= peakThreshold)
+         {
+             _silentAccumSec = 0;
+-            _activeAccumSec += dt;
++            _activeAccumSec += Math.Min(dt, 0.25);
+             _lastActiveProc = bestProc;
+-            if (_activeAccumSec >= 1.35)
++            if (_activeAccumSec >= 0.46)
+             {
+                 _debouncedActive = true;
+             }
+@@ -186,7 +186,7 @@
+                 if (_silentAccumSec > 0.5)
+                     _activeAccumSec = 0;
+             }
+-            else if (_silentAccumSec >= 2.4)
++            else if (_silentAccumSec >= 1.2)
+             {
+                 _debouncedActive = false;
+                 _activeAccumSec = 0;
+--- a/src/FxePet/Native/BeatSyncEngine.cs
++++ b/src/FxePet/Native/BeatSyncEngine.cs
+@@ -14,8 +14,7 @@
+ 
+ /// <summary>
+ /// Zero-dependency real-time WASAPI Loopback audio capture + Spectral Flux onset detector +
+-/// long-window in-memory cumulative BPM histogram (with parabolic sub-bin interpolation) +
+-/// Phase-Locked Loop (PLL) beat tracker. Zero disk writes, zero idle CPU when audio gate is closed.
++/// adaptive BPM histogram + phase-locked beat clock. No device or timer while gated off.
+ /// </summary>
+ public sealed class BeatSyncEngine : IDisposable
+ {
+@@ -24,7 +23,9 @@
+     private const uint ClsCtxAll = 0x17;
+     private const int AudClntShareModeShared = 0;
+     private const uint AudClntStreamFlagsLoopback = 0x00020000;
++    private const uint AudClntStreamFlagsEventCallback = 0x00040000;
+     private const uint AudClntBufferFlagsSilent = 0x2;
++    private const uint AudClntBufferFlagsTimestampError = 0x4;
+ 
+     private static readonly Guid ClsidMMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
+     private static readonly Guid IidIAudioClient = new("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
+@@ -103,12 +104,13 @@
+     private const int FftSize = 1024;
+     private const int HopSize = 512;
+     private const int OdfHistoryLen = 560; // ~6.0 seconds at 48kHz / 512 = 93.75 Hz
+-
+-    // Long-window in-memory BPM voting histogram (76.0 .. 158.0 BPM, 0.5 BPM step -> 165 bins = 1.3 KB RAM)
+-    private const double MinBpm = 76.0;
+-    private const double MaxBpm = 158.0;
++    private const double SilenceTimeout = 1.06; // Allow one full beat even at 60 BPM.
++
++    // The animation clock follows the measured beat 1:1, including faster tracks.
++    private const double MinBpm = 60.0;
++    private const double MaxBpm = 180.0;
+     private const double BpmStep = 0.5;
+-    private const int BpmBins = 165;
++    private const int BpmBins = (int)((MaxBpm - MinBpm) / BpmStep) + 1;
+ 
+     private readonly float[] _hannWindow = new float[FftSize];
+     private readonly float[] _sampleRing = new float[FftSize];
+@@ -125,12 +127,16 @@
+     private int _odfValidCount;
+     private int _hopsSinceEstimate;
+ 
+-    // Volatile in-RAM cumulative histogram for rock-steady per-track BPM locking
++    // Scores and autocorrelations are reused, not allocated per estimate.
+     private readonly double[] _bpmHistogram = new double[BpmBins];
+     private readonly double[] _instScores = new double[BpmBins];
++    private readonly double[] _tempoPrior = new double[BpmBins];
++    private readonly double[] _lagCache = new double[OdfHistoryLen];
+     private double _histogramWeight;
+     private int _instMismatchCount;
++    private double _mismatchBpm;
+     private double _lastNonSilentBlockSec = -100;
++    private double _lastBlockSec = -100;
+ 
+     // Synchronized shared state between capture thread and UI thread
+     private readonly object _sync = new();
+@@ -138,7 +144,7 @@
+ 
+     private double _sampleRate = 48000.0;
+     private volatile bool _analysisGateOpen;
+-    private volatile bool _resetTrackPending;
++    private bool _useEvents = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 15063);
+ 
+     private double _estimatedBpm = 120.0;
+     private double _confidence;
+@@ -148,9 +154,9 @@
+     private double _pllTotalBeats;
+     private double _pllLastUpdateSec;
+ 
+-    private readonly CancellationTokenSource _cts = new();
++    private readonly AutoResetEvent _wake = new(false);
+     private readonly Thread _workerThread;
+-    private bool _disposed;
++    private volatile bool _disposed;
+ 
+     public BeatSyncEngine()
+     {
+@@ -159,7 +165,11 @@
+             _hannWindow[i] = 0.5f * (1.0f - MathF.Cos(2.0f * MathF.PI * i / (FftSize - 1)));
+         }
+ 
+-        _pllLastUpdateSec = _clock.Elapsed.TotalSeconds;
++        for (int i = 0; i < BpmBins; i++)
++        {
++            double z = Math.Log((MinBpm + i * BpmStep) / 118.0) / 0.48;
++            _tempoPrior[i] = 0.76 + 0.24 * Math.Exp(-0.5 * z * z);
++        }
+ 
+         _workerThread = new Thread(CaptureLoop)
+         {
+@@ -176,12 +186,12 @@
+     /// </summary>
+     public void SetAnalysisGate(bool open)
+     {
+-        bool prev = _analysisGateOpen;
+-        _analysisGateOpen = open;
+-        if (prev && !open)
+-        {
+-            // Audio stopped -> clear in-memory histogram for next song
+-            NotifyTrackChanged();
++        lock (_sync)
++        {
++            if (_disposed || _analysisGateOpen == open) return;
++            _analysisGateOpen = open;
++            if (!open) ResetDspBuffers();
++            _wake.Set();
+         }
+     }
+ 
+@@ -190,73 +200,60 @@
+     /// </summary>
+     public void NotifyTrackChanged()
+     {
+-        _resetTrackPending = true;
++        lock (_sync) ResetDspBuffers();
++    }
++
++    public BeatSnapshot GetSnapshot()
++    {
+         lock (_sync)
+         {
+-            _isBeatLocked = false;
+-            _confidence = 0;
+-        }
+-    }
+-
+-    public BeatSnapshot GetSnapshot()
+-    {
+-        double now = _clock.Elapsed.TotalSeconds;
+-        lock (_sync)
+-        {
+-            double dt = Math.Clamp(now - _pllLastUpdateSec, 0.0, 0.25);
+-            _pllLastUpdateSec = now;
+-
++            double now = _clock.Elapsed.TotalSeconds;
++            // Some endpoints stop emitting packets entirely on pause.
++            if (_lastNonSilentBlockSec >= 0 && now - _lastNonSilentBlockSec > SilenceTimeout)
++                ResetDspBuffers();
+             bool active = _analysisGateOpen;
+-            double effectiveBpm = FoldBpmToComfortRange(_estimatedBpm);
+-            if (active)
+-            {
+-                _pllTotalBeats += dt * (effectiveBpm / 60.0);
+-            }
+-
+-            double phase = _pllTotalBeats - Math.Floor(_pllTotalBeats);
++            double effectiveBpm = _estimatedBpm;
++            // Project from the last audio timestamp. Reading the UI must not move the DSP clock.
++            double dt = active && _isBeatLocked ? Math.Max(0, Math.Max(now, _lastBlockSec) - _pllLastUpdateSec) : 0;
++            double beats = _pllTotalBeats + dt * (effectiveBpm / 60.0);
+             return new BeatSnapshot(
+                 IsAudioActive: active,
+                 IsBeatLocked: active && _isBeatLocked,
+                 RawBpm: _estimatedBpm,
+                 EffectiveBpm: effectiveBpm,
+                 Confidence: active ? _confidence : 0.0,
+-                TotalBeats: _pllTotalBeats,
+-                BeatPhase: phase);
+-        }
+-    }
+-
+-    private static double FoldBpmToComfortRange(double bpm)
+-    {
+-        if (bpm <= 1e-3) return 120.0;
+-        double eff = bpm;
+-        while (eff > 152.0) eff *= 0.5;
+-        while (eff < 76.0) eff *= 2.0;
+-        return eff;
++                TotalBeats: beats,
++                BeatPhase: beats - Math.Floor(beats));
++        }
+     }
+ 
+     private void CaptureLoop()
+     {
+-        var token = _cts.Token;
+-        while (!token.IsCancellationRequested)
+-        {
+-            try
+-            {
+-                RunSingleDeviceSession(token);
+-            }
+-            catch
+-            {
+-                // Device unplugged/switched or no audio endpoint available; retry gently
+-            }
+-
+-            if (!token.IsCancellationRequested)
+-            {
+-                Thread.Sleep(1000);
+-            }
+-        }
+-    }
+-
+-    private void RunSingleDeviceSession(CancellationToken token)
+-    {
++        try
++        {
++            _wake.WaitOne();
++            while (!_disposed)
++            {
++                if (!_analysisGateOpen)
++                {
++                    _wake.WaitOne();
++                    continue;
++                }
++                _wake.WaitOne(0); // Consume a rapid close/reopen before binding the new endpoint.
++                if (_disposed || !_analysisGateOpen) continue;
++                try { RunSingleDeviceSession(); }
++                catch { /* Endpoint disappeared. Reacquire it only if still needed. */ }
++                if (!_disposed && _analysisGateOpen) _wake.WaitOne(750);
++            }
++        }
++        finally { lock (_sync) _wake.Dispose(); }
++    }
++
++    private void RunSingleDeviceSession()
++    {
++        using var samplesReady = new AutoResetEvent(false);
++        WaitHandle[] signals = [_wake, samplesReady];
++        bool started = false;
+         IMMDeviceEnumerator? enumerator = null;
+         IMMDevice? device = null;
+         IAudioClient? audioClient = null;
+@@ -283,7 +280,7 @@
+                 return;
+ 
+             var wf = Marshal.PtrToStructure<WaveFormatEx>(formatPtr);
+-            bool isFloat = wf.FormatTag == 3;
++            bool isFloat = wf.FormatTag == 3 && wf.BitsPerSample == 32;
+             bool isPcm16 = wf.FormatTag == 1 && wf.BitsPerSample == 16;
+ 
+             if (wf.FormatTag == 0xFFFE)
+@@ -293,16 +290,27 @@
+                 isPcm16 = wfx.SubFormat == KsDataFormatSubtypePcm && wf.BitsPerSample == 16;
+             }
+ 
+-            if (!isFloat && !isPcm16)
++            if ((!isFloat && !isPcm16) || wf.Channels == 0 || wf.SamplesPerSec < 8000 ||
++                wf.BlockAlign != wf.Channels * (wf.BitsPerSample / 8))
+                 return;
+ 
+-            int channels = Math.Max(1, (int)wf.Channels);
+-            uint sampleRate = Math.Max(8000u, wf.SamplesPerSec);
+-            lock (_sync) { _sampleRate = sampleRate; }
++            int channels = wf.Channels;
++            uint sampleRate = wf.SamplesPerSec;
++            lock (_sync)
++            {
++                if (_disposed || !_analysisGateOpen) return;
++                ResetDspBuffers();
++                _sampleRate = sampleRate;
++            }
+ 
+             const long bufferDuration = 1_000_000; // 100ms
+-            if (audioClient.Initialize(AudClntShareModeShared, AudClntStreamFlagsLoopback, bufferDuration, 0, formatPtr, IntPtr.Zero) != 0)
++            uint streamFlags = AudClntStreamFlagsLoopback | (_useEvents ? AudClntStreamFlagsEventCallback : 0u);
++            if (audioClient.Initialize(AudClntShareModeShared, streamFlags, bufferDuration, 0, formatPtr, IntPtr.Zero) != 0 ||
++                (_useEvents && audioClient.SetEventHandle(samplesReady.SafeWaitHandle.DangerousGetHandle()) != 0))
++            {
++                _useEvents = false; // Retry on a fresh client with timed waits for legacy drivers.
+                 return;
++            }
+ 
+             var iidCapture = IidIAudioCaptureClient;
+             if (audioClient.GetService(ref iidCapture, out var capObj) != 0)
+@@ -310,65 +318,62 @@
+             captureClient = capObj as IAudioCaptureClient;
+             if (captureClient == null) return;
+ 
+-            if (audioClient.Start() != 0)
++            if (!_analysisGateOpen || _disposed || audioClient.Start() != 0)
+                 return;
++            started = true;
+ 
+             var tempMono = new float[4096];
+-            double sessionStartSec = _clock.Elapsed.TotalSeconds;
+-
+-            while (!token.IsCancellationRequested)
+-            {
+-                double nowSec = _clock.Elapsed.TotalSeconds;
+-                // Rebind periodically when idle in case user switched headphones / Bluetooth
+-                if (!_analysisGateOpen && nowSec - sessionStartSec > 10.0)
+-                    break;
++            while (_analysisGateOpen && !_disposed)
++            {
++                int signal = _useEvents ? WaitHandle.WaitAny(signals, 150) : (_wake.WaitOne(10) ? 0 : 1);
++                if (signal == 0 || !_analysisGateOpen || _disposed) break;
+ 
+                 int hrNext = captureClient.GetNextPacketSize(out uint packetFrames);
+                 if (hrNext != 0) break;
+-
+-                if (packetFrames == 0)
+-                {
+-                    Thread.Sleep(_analysisGateOpen ? 10 : 30);
+-                    continue;
+-                }
+-
+-                while (packetFrames > 0 && !token.IsCancellationRequested)
++                if (signal == WaitHandle.WaitTimeout && packetFrames > 0) _useEvents = false;
++                while (packetFrames > 0 && _analysisGateOpen && !_disposed)
+                 {
+                     int hrBuf = captureClient.GetBuffer(
+                         out IntPtr dataPtr,
+                         out uint framesAvailable,
+                         out uint flags,
+                         out _,
+-                        out _);
++                        out ulong qpc100ns);
+                     if (hrBuf != 0) return;
+ 
++                    float blockPeak = 0;
++                    bool silent = (flags & AudClntBufferFlagsSilent) != 0 || dataPtr == IntPtr.Zero;
+                     try
+                     {
+-                        bool silent = (flags & AudClntBufferFlagsSilent) != 0 || dataPtr == IntPtr.Zero;
+-                        // Skip all FFT/DSP work when the external app-filter gate is closed!
+-                        if (_analysisGateOpen && !silent && framesAvailable > 0)
++                        if (!silent && framesAvailable > 0)
+                         {
+                             if (tempMono.Length < framesAvailable)
+                                 tempMono = new float[framesAvailable];
+-
+-                            float blockPeak = ExtractMono(dataPtr, (int)framesAvailable, channels, isFloat, tempMono);
+-                            ProcessAudioBlock(tempMono, (int)framesAvailable, blockPeak, _clock.Elapsed.TotalSeconds);
++                            blockPeak = ExtractMono(dataPtr, (int)framesAvailable, channels, isFloat, tempMono);
+                         }
+                     }
+                     finally
+                     {
+-                        captureClient.ReleaseBuffer(framesAvailable);
++                        Marshal.ThrowExceptionForHR(captureClient.ReleaseBuffer(framesAvailable));
+                     }
+ 
++                    // WASAPI timestamps the first sample in 100 ns QPC units, not Stopwatch ticks.
++                    double endSec = _clock.Elapsed.TotalSeconds;
++                    if (qpc100ns != 0 && (flags & AudClntBufferFlagsTimestampError) == 0)
++                    {
++                        double age = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency -
++                                     qpc100ns * 1e-7 - framesAvailable / (double)sampleRate;
++                        if (age > 0 && age < 0.5) endSec -= age;
++                    }
++                    ProcessAudioBlock(tempMono, (int)framesAvailable, blockPeak, endSec);
+                     if (captureClient.GetNextPacketSize(out packetFrames) != 0)
+                         return;
+                 }
+             }
+-
+-            audioClient.Stop();
+         }
+         finally
+         {
++            if (started) try { audioClient?.Stop(); } catch { }
+             if (formatPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(formatPtr);
+             if (captureClient != null) try { Marshal.ReleaseComObject(captureClient); } catch { }
+             if (audioClient != null) try { Marshal.ReleaseComObject(audioClient); } catch { }
+@@ -417,44 +422,54 @@
+ 
+     private void ProcessAudioBlock(float[] mono, int count, float blockPeak, double nowSec)
+     {
+-        if (_resetTrackPending)
+-        {
+-            ResetDspBuffers();
+-        }
+-
+-        // For non-SMTC players (e.g. desktop NetEase Cloud Music without SMTC), detect brief track-transition gaps (> 0.75s)
+-        if (blockPeak >= 0.005f)
+-        {
+-            if (_lastNonSilentBlockSec > 0 && (nowSec - _lastNonSilentBlockSec) > 0.75 && _histogramWeight > 0)
+-            {
++        // One short critical section per packet; never hold it over a WASAPI call or a wait.
++        lock (_sync)
++        {
++            if (!_analysisGateOpen || _disposed || count <= 0) return;
++            double startSec = nowSec - count / _sampleRate;
++            if (_lastNonSilentBlockSec >= 0 && startSec - _lastNonSilentBlockSec > SilenceTimeout)
+                 ResetDspBuffers();
+-                lock (_sync) { _isBeatLocked = false; }
+-            }
+-            _lastNonSilentBlockSec = nowSec;
+-        }
+-
+-        for (int i = 0; i < count; i++)
+-        {
+-            _sampleRing[_sampleRingPos] = mono[i];
+-            _sampleRingPos = (_sampleRingPos + 1) & (FftSize - 1);
+-            _samplesSinceHop++;
+-
+-            if (_samplesSinceHop >= HopSize)
+-            {
++
++            bool audible = blockPeak >= 0.0003f && float.IsFinite(blockPeak);
++            if (!audible && (_lastNonSilentBlockSec < 0 || nowSec - _lastNonSilentBlockSec > SilenceTimeout))
++            {
++                if (_lastNonSilentBlockSec >= 0) ResetDspBuffers();
++                return;
++            }
++
++            // Loopback may omit silent packets between short sounds. Preserve their spacing.
++            double missing = startSec - _lastBlockSec;
++            int padding = _lastBlockSec >= 0 && missing is > 0.025 and <= SilenceTimeout
++                ? (int)Math.Round(missing * _sampleRate) : 0;
++            if (audible) _lastNonSilentBlockSec = nowSec;
++            _lastBlockSec = nowSec;
++
++            for (int i = -padding; i < count; i++)
++            {
++                // Silent packets need not supply an actual PCM buffer.
++                _sampleRing[_sampleRingPos] = audible && i >= 0 && float.IsFinite(mono[i]) ? mono[i] : 0;
++                _sampleRingPos = (_sampleRingPos + 1) & (FftSize - 1);
++                if (++_samplesSinceHop < HopSize) continue;
+                 _samplesSinceHop = 0;
+-                ComputeSpectralFluxHop(nowSec);
++                // Flux is centred in the analysis window, not at the packet boundary.
++                ComputeSpectralFluxHop(nowSec - (count - i - 1 + FftSize / 2) / _sampleRate);
+             }
+         }
+     }
+ 
+     private void ResetDspBuffers()
+     {
+-        _resetTrackPending = false;
++        _lastNonSilentBlockSec = _lastBlockSec = -100;
++        _isBeatLocked = false;
++        _estimatedBpm = 120;
++        _confidence = _pllTotalBeats = _pllLastUpdateSec = 0;
++        _sampleRingPos = _samplesSinceHop = 0;
+         _odfValidCount = 0;
+         _odfWritePos = 0;
+         _hopsSinceEstimate = 0;
+         _histogramWeight = 0;
+         _instMismatchCount = 0;
++        Array.Clear(_sampleRing);
+         Array.Clear(_prevMag);
+         Array.Clear(_bpmHistogram);
+         Array.Clear(_rawFluxRing);
+@@ -463,11 +478,6 @@
+ 
+     private void ComputeSpectralFluxHop(double nowSec)
+     {
+-        if (_resetTrackPending)
+-        {
+-            ResetDspBuffers();
+-        }
+-
+         int pos = _sampleRingPos;
+         for (int i = 0; i < FftSize; i++)
+         {
+@@ -477,9 +487,7 @@
+ 
+         FftInPlace(_fftReal, _fftImag);
+ 
+-        double sr;
+-        lock (_sync) { sr = _sampleRate; }
+-        double binHz = sr / FftSize;
++        double binHz = _sampleRate / FftSize;
+ 
+         // Weighted log-magnitude spectral flux emphasizing kick drums (45..180Hz) & snare/bass (180..500Hz)
+         int maxBin = Math.Min(FftSize / 2 - 1, (int)(7500.0 / binHz));
+@@ -489,13 +497,14 @@
+         {
+             double re = _fftReal[k];
+             double im = _fftImag[k];
+-            double mag = Math.Log(1.0 + 12.0 * Math.Sqrt(re * re + im * im));
++            double power = re * re + im * im;
++            double freq = k * binHz;
++            double mag = Math.Log(1.0 + 12.0 * Math.Sqrt(power));
+             double diff = mag - _prevMag[k];
+             _prevMag[k] = mag;
+ 
+             if (diff > 0)
+             {
+-                double freq = k * binHz;
+                 double weight = freq <= 180.0 ? 2.8 : (freq <= 500.0 ? 1.4 : (freq >= 1800.0 ? 0.55 : 0.4));
+                 flux += diff * weight;
+             }
+@@ -513,7 +522,7 @@
+         }
+         mean /= Math.Max(1, avail);
+ 
+-        double odfVal = Math.Max(0.0, flux - mean * 1.15);
++        double odfVal = Math.Max(0.0, flux - mean * 1.15 - 0.05);
+         _odfRing[_odfWritePos] = odfVal;
+ 
+         _odfWritePos = (_odfWritePos + 1) % OdfHistoryLen;
+@@ -526,32 +535,36 @@
+     private void UpdateTempoAndPhase(double nowSec)
+     {
+         _hopsSinceEstimate++;
+-        // Evaluate roughly every ~0.32s (~30 hops at 93.75 Hz) once >= 2.3s of ODF is available
+-        if (_hopsSinceEstimate < 30 || _odfValidCount < 210)
++        double odfRate = _sampleRate / HopSize;
++        // Faster acquisition, then back off once the histogram has stabilised.
++        if (_hopsSinceEstimate < odfRate * (_isBeatLocked ? 0.26 : 0.16) || _odfValidCount < 1.35 * odfRate)
+             return;
+ 
+         _hopsSinceEstimate = 0;
+-        if (!_analysisGateOpen) return;
+-
+-        double sr;
+-        lock (_sync) { sr = _sampleRate; }
+-        double odfRate = sr / HopSize;
+-
+-        int n = _odfValidCount;
++        int n = Math.Min(_odfValidCount, (int)Math.Ceiling(4.5 * odfRate));
+         Span<double> odf = stackalloc double[n];
+         double energySum = 0;
+         for (int i = 0; i < n; i++)
+         {
+             int idx = (_odfWritePos - n + i + OdfHistoryLen) % OdfHistoryLen;
+-            double v = _odfRing[idx];
++            // Favour recent onsets so the tail of the previous song doesn't dominate.
++            double v = _odfRing[idx] * (0.4 + 0.6 * (i + 1) / n);
+             odf[i] = v;
+             energySum += v * v;
+         }
+ 
+         if (energySum < 1e-4)
++        {
++            _confidence = 0;
++            _isBeatLocked = false;
++            _histogramWeight = 0;
++            Array.Clear(_bpmHistogram);
+             return;
+-
+-        // 1. Instantaneous multi-harmonic autocorrelation across 76.0 .. 158.0 BPM
++        }
++
++        // 1. Instantaneous multi-harmonic autocorrelation across the tempo range.
++        Array.Fill(_lagCache, -1.0, 0, n);
++        int maxLag = n - Math.Max(n / 4, (int)Math.Ceiling(odfRate * 0.40));
+         double instPeak = 0;
+         int instBestBin = 0;
+         double instSum = 0;
+@@ -565,20 +578,25 @@
+             int lag2 = (int)Math.Round(lagF * 2.0);
+             int lag3 = (int)Math.Round(lagF * 3.0);
+ 
+-            if (lag1 <= 1 || lag1 >= n - 20)
++            if (lag1 <= 1 || lag1 > maxLag)
+             {
+                 _instScores[b] = 0;
+                 continue;
+             }
+ 
+-            double ac1 = AutocorrAt(odf, n, lag1);
+-            double ac2 = lag2 < n - 20 ? AutocorrAt(odf, n, lag2) : 0;
+-            double ac3 = lag3 < n - 20 ? AutocorrAt(odf, n, lag3) : 0;
+-
+-            double logRatio = Math.Log(bpm / 118.0);
+-            double prior = Math.Exp(-0.5 * (logRatio / 0.48) * (logRatio / 0.48));
+-
+-            double score = (ac1 * 1.0 + ac2 * 0.72 + ac3 * 0.45) * (0.76 + 0.24 * prior);
++            double ac1 = AutocorrAt(odf, lag1);
++            double ac2 = lag2 <= maxLag ? AutocorrAt(odf, lag2) : 0;
++            double ac3 = lag3 <= maxLag ? AutocorrAt(odf, lag3) : 0;
++            double score = (ac1 + ac2 * 0.72 + ac3 * 0.45) * _tempoPrior[b];
++            // A half-tempo hypothesis also matches every second kick. Penalise it only
++            // if the intervening onsets form a comparably strong, independent train.
++            if (bpm * 2 <= MaxBpm && ac1 > 0)
++            {
++                double between = AutocorrAt(odf, (int)Math.Round(lagF * .5));
++                if (lagF * 1.5 <= maxLag)
++                    between = (between + AutocorrAt(odf, (int)Math.Round(lagF * 1.5))) * .5;
++                score *= 1 - .24 * Math.Clamp((between / ac1 - .60) / .30, 0, 1);
++            }
+             _instScores[b] = score;
+             instSum += score;
+             validBins++;
+@@ -592,43 +610,26 @@
+         double instAvg = validBins > 0 ? instSum / validBins : 1e-6;
+         double instRatio = instAvg > 1e-9 ? instPeak / instAvg : 0.0;
+         double instConf = Math.Clamp((instRatio - 1.32) / 1.45, 0.0, 1.0);
+-
+-        // Fallback track-change detector for gapless non-SMTC players:
+-        // If strong rhythmic beats consistently disagree with the locked BPM for ~2.6s (8 consecutive windows), reset histogram!
++        instConf *= Math.Clamp(instPeak * n / energySum / 0.32, 0, 1);
++
++        // Require repeated agreement on a new tempo; a single drum fill must not reset the vote.
+         double instBestBpm = MinBpm + instBestBin * BpmStep;
+-        bool currentlyLocked;
+-        double currentLockedBpm;
+-        lock (_sync)
+-        {
+-            currentlyLocked = _isBeatLocked;
+-            currentLockedBpm = _estimatedBpm;
+-        }
+-        if (currentlyLocked && instConf >= 0.42)
+-        {
+-            if (Math.Abs(instBestBpm - currentLockedBpm) > 5.0)
+-            {
+-                _instMismatchCount++;
+-                if (_instMismatchCount >= 8)
+-                {
+-                    Array.Clear(_bpmHistogram);
+-                    _histogramWeight = 0;
+-                    _instMismatchCount = 0;
+-                    lock (_sync) { _isBeatLocked = false; }
+-                }
+-            }
+-            else
+-            {
++        if (_isBeatLocked && instConf >= 0.42 && Math.Abs(instBestBpm - _estimatedBpm) > 5)
++        {
++            if (Math.Abs(_mismatchBpm - instBestBpm) > 3) _instMismatchCount = 0;
++            _mismatchBpm = instBestBpm;
++            if (++_instMismatchCount >= 3)
++            {
++                Array.Clear(_bpmHistogram);
++                _histogramWeight = 0;
+                 _instMismatchCount = 0;
+-            }
+-        }
+-        else if (instConf < 0.22)
+-        {
+-            _instMismatchCount = 0;
+-        }
+-
+-        // 2. Accumulate ONLY rhythmic frames into the volatile 30-second in-RAM BPM histogram!
+-        //    (Slow decay 0.985 per 0.32s => ~22-30s effective memory across the song, immune to drum fills!)
+-        const double histDecay = 0.985;
++                _isBeatLocked = false;
++            }
++        }
++        else _instMismatchCount = 0;
++
++        // 2. Vote with rhythmic frames only; forget stale votes during long breakdowns.
++        const double histDecay = 0.95;
+         if (instConf >= 0.22 && instPeak > instAvg + 1e-9)
+         {
+             double denom = instPeak - instAvg;
+@@ -639,6 +640,11 @@
+                 _bpmHistogram[b] = _bpmHistogram[b] * histDecay + (norm * norm) * instConf;
+             }
+             _histogramWeight = _histogramWeight * histDecay + instConf;
++        }
++        else
++        {
++            for (int b = 0; b < BpmBins; b++) _bpmHistogram[b] *= 0.75;
++            _histogramWeight *= 0.75;
+         }
+ 
+         // 3. Extract the winning BPM from the cumulative histogram with parabolic sub-bin refinement
+@@ -674,45 +680,28 @@
+         double histProminence = histAvg > 1e-9 ? histPeak / histAvg : 0.0;
+         double histConf = Math.Clamp((histProminence - 2.2) / 5.5, 0.0, 1.0);
+ 
+-        // 4. Determine locked BPM & evaluate beat phase comb AT the locked BPM
+-        double lockedBpmForPhase;
+-        bool shouldLockNow;
+-        bool wasLocked;
+-        lock (_sync)
+-        {
+-            wasLocked = _isBeatLocked;
+-            _confidence = Math.Max(histConf, instConf * 0.85);
+-            shouldLockNow = _histogramWeight >= 1.25 && histConf >= 0.25;
+-
+-            if (shouldLockNow)
+-            {
+-                if (!wasLocked)
+-                {
+-                    _estimatedBpm = exactBpm;
+-                    _isBeatLocked = true;
+-                }
+-                else
+-                {
+-                    // Gentle convergence toward the cumulative histogram peak (rock-steady!)
+-                    double diff = Math.Abs(exactBpm - _estimatedBpm);
+-                    double alpha = diff <= 2.5 ? 0.12 : 0.22;
+-                    _estimatedBpm = _estimatedBpm * (1.0 - alpha) + exactBpm * alpha;
+-                }
+-            }
+-            else if (_histogramWeight < 0.35 && instConf < 0.14)
+-            {
+-                _isBeatLocked = false;
+-            }
+-
+-            lockedBpmForPhase = _estimatedBpm;
+-        }
+-
+-        // 5. Phase comb alignment at lockedBpmForPhase (only nudge PLL when real beats are present;
+-        //    during quiet vocal breakdowns, let the PLL coast smoothly on the locked BPM!)
+-        if (!shouldLockNow || instConf < 0.22)
+-            return;
+-
+-        double periodHops = odfRate * 60.0 / lockedBpmForPhase;
++        // 4. Advance the capture clock at the previous tempo before changing its rate.
++        bool wasLocked = _isBeatLocked;
++        if (wasLocked)
++            _pllTotalBeats += Math.Max(0, nowSec - _pllLastUpdateSec) * _estimatedBpm / 60;
++        _pllLastUpdateSec = nowSec;
++        _confidence = Math.Max(histConf * Math.Min(1, _histogramWeight), instConf * 0.85);
++        if (_histogramWeight < 0.35 && instConf < 0.14) _isBeatLocked = false;
++        if (_histogramWeight < 1.25 || histConf < 0.25 || instConf < 0.22) return;
++
++        if (!wasLocked)
++        {
++            _estimatedBpm = exactBpm;
++            _isBeatLocked = true;
++        }
++        else
++        {
++            double alpha = Math.Abs(exactBpm - _estimatedBpm) <= 2.5 ? 0.12 : 0.22;
++            _estimatedBpm += (exactBpm - _estimatedBpm) * alpha;
++        }
++
++        // 5. Find the strongest onset train at the raw tempo, then map to the animation clock.
++        double periodHops = odfRate * 60.0 / _estimatedBpm;
+         int periodInt = Math.Max(8, (int)Math.Round(periodHops));
+         double bestPhaseScore = -1;
+         int bestPhaseOffset = 0;
+@@ -738,42 +727,34 @@
+             }
+         }
+ 
+-        double measuredPhase = (bestPhaseOffset / periodHops) % 1.0;
+-
+-        lock (_sync)
+-        {
+-            if (!_isBeatLocked) return;
+-
+-            double dt = Math.Clamp(nowSec - _pllLastUpdateSec, 0.0, 0.25);
+-            _pllLastUpdateSec = nowSec;
+-            double effBpm = FoldBpmToComfortRange(_estimatedBpm);
+-            _pllTotalBeats += dt * (effBpm / 60.0);
+-
+-            if (!wasLocked)
+-            {
+-                // Snap initial phase on first lock
+-                _pllTotalBeats = Math.Floor(_pllTotalBeats) + measuredPhase;
+-            }
+-            else
+-            {
+-                double currentPhase = _pllTotalBeats - Math.Floor(_pllTotalBeats);
+-                double err = measuredPhase - currentPhase;
+-                if (err > 0.5) err -= 1.0;
+-                if (err < -0.5) err += 1.0;
+-
+-                // Smooth PLL correction (never jumps visually)
+-                _pllTotalBeats += err * 0.24;
+-            }
+-        }
+-    }
+-
+-    private static double AutocorrAt(ReadOnlySpan<double> odf, int n, int lag)
+-    {
++        double measuredPhase = bestPhaseOffset / periodHops;
++        if (!wasLocked)
++        {
++            _pllTotalBeats = Math.Floor(_pllTotalBeats) + measuredPhase;
++            return;
++        }
++
++        double err = measuredPhase - _pllTotalBeats;
++        err -= Math.Round(err);
++        _pllTotalBeats += Math.Clamp(err * 0.24, -0.035, 0.035);
++    }
++
++    private double AutocorrAt(ReadOnlySpan<double> odf, int lag)
++    {
++        // A beat spaced 33.5 hops apart alternates between 33 and 34, while its
++        // double spans exactly 67. Give adjacent hops credit, or the half-rate wins.
++        return (RawCorrelation(odf, lag) + .65 * (RawCorrelation(odf, lag - 1)
++            + RawCorrelation(odf, lag + 1))) / 2.3;
++    }
++
++    private double RawCorrelation(ReadOnlySpan<double> odf, int lag)
++    {
++        if (_lagCache[lag] >= 0) return _lagCache[lag];
+         double sum = 0;
+-        int len = n - lag;
++        int len = odf.Length - lag;
+         for (int i = 0; i < len; i++)
+             sum += odf[i] * odf[i + lag];
+-        return sum / len;
++        return _lagCache[lag] = sum / len;
+     }
+ 
+     private static void FftInPlace(double[] real, double[] imag)
+@@ -826,10 +807,15 @@
+ 
+     public void Dispose()
+     {
+-        if (_disposed) return;
+-        _disposed = true;
+-        _cts.Cancel();
+-        try { _workerThread.Join(500); } catch { }
+-        _cts.Dispose();
++        lock (_sync)
++        {
++            if (_disposed) return;
++            _disposed = true;
++            _analysisGateOpen = false;
++            ResetDspBuffers();
++            _wake.Set();
++        }
++        // The worker owns its wait handle even if a slow endpoint outlives the join.
++        _workerThread.Join(500);
+     }
+ }
 --- a/src/FxePet/UI/PetWindow.xaml.cs
 +++ b/src/FxePet/UI/PetWindow.xaml.cs
 @@ -186,7 +186,8 @@
@@ -233,7 +1255,7 @@
                      _controller.BeginDrag(pt.X, pt.Y);
                  }
              }
-@@ -244,9 +246,41 @@
+@@ -244,9 +246,45 @@
                  _controller.EndDrag(pt.X, pt.Y);
              }
          }
@@ -249,19 +1271,23 @@
 +    }
 +
 +    private System.Media.SoundPlayer? _clickPlayer;
-+    private bool _useDefault;
++    private bool _loadedDarling;
 +
-+    private void PlayClickSound()
++    private void PlayClickSound(bool fallback = false)
 +    {
 +        try
 +        {
-+            if (_clickPlayer == null)
++            if (_clickPlayer == null || _loadedDarling != _settings.DarlingVoice)
 +            {
-+                string path = System.IO.Path.Combine(AppContext.BaseDirectory, "click.wav");
-+                _useDefault |= !System.IO.File.Exists(path);
-+                var stream = _useDefault
-+                    ? typeof(PetWindow).Assembly.GetManifestResourceStream("Tap.Default.wav")
-+                    : new System.IO.MemoryStream(System.IO.File.ReadAllBytes(path));
++                _clickPlayer?.Dispose();
++                _clickPlayer = null;
++                _loadedDarling = _settings.DarlingVoice;
++                var asm = typeof(PetWindow).Assembly;
++                string path = System.IO.Path.Combine(AppContext.BaseDirectory, _loadedDarling ? "darling.wav" : "click.wav");
++                var stream = !fallback && System.IO.File.Exists(path)
++                    ? new System.IO.MemoryStream(System.IO.File.ReadAllBytes(path))
++                    : asm.GetManifestResourceStream(_loadedDarling ? "Tap.Darling.wav" : "Tap.Default.wav")
++                        ?? asm.GetManifestResourceStream("Tap.Default.wav");
 +                if (stream == null) return;
 +                _clickPlayer = new System.Media.SoundPlayer(stream);
 +                _clickPlayer.Load();
@@ -274,11 +1300,11 @@
 +            Debug.WriteLine(ex.Message);
 +            _clickPlayer?.Dispose();
 +            _clickPlayer = null;
-+            if (!_useDefault) { _useDefault = true; PlayClickSound(); }
++            if (!fallback) PlayClickSound(true);
          }
      }
  
-@@ -277,6 +311,7 @@
+@@ -277,6 +315,7 @@
              CompositionTarget.Rendering -= OnFrameTick;
              _renderingHooked = false;
          }
@@ -297,18 +1323,44 @@
          Width="444"
          MaxHeight="740"
          SizeToContent="Height"
-@@ -587,6 +587,10 @@
+@@ -511,8 +511,16 @@
+                             </DockPanel>
+                         </Border>
+ 
+-                        <CheckBox x:Name="MusicDanceCheck" Content="音乐律动" Click="OnOptionToggled" />
+-                        <CheckBox x:Name="BpmSyncCheck" Content="音乐律动同步 BPM 踩点（实验性）" Click="OnOptionToggled" />
++                        <UniformGrid Columns="2">
++                            <CheckBox x:Name="MusicDanceCheck" Content="音乐律动" Click="OnOptionToggled" />
++                            <CheckBox x:Name="BpmSyncCheck" Content="跳舞跟随 BPM" Click="OnOptionToggled" />
++                        </UniformGrid>
++                        <CheckBox x:Name="ThirstyBeatCheck" Content="想喝酒时跟拍收缩（一拍一轮）" ToolTip="每拍完成一次伸缩，随 BPM 平滑调速，每轮结束时微调节拍。没有节拍时恢复原速。" Click="OnOptionToggled" />
++                        <DockPanel Margin="0,2,0,6" ToolTip="正值提前，负值延后。蓝牙耳机可以尝试负值。">
++                            <TextBlock Text="跟拍偏移" Style="{StaticResource LabelStyle}" Width="105" />
++                            <TextBlock DockPanel.Dock="Right" Width="64" TextAlignment="Right" Style="{StaticResource LabelStyle}" Text="{Binding ElementName=OffsetSlider, Path=Value, StringFormat={}{0:0} ms}" />
++                            <Slider x:Name="OffsetSlider" Minimum="-300" Maximum="300" TickFrequency="10" IsSnapToTickEnabled="True" ValueChanged="OnMusicSliderChanged" />
++                        </DockPanel>
+ 
+                         <!-- Audio Source Filter Mode -->
+                         <Grid Margin="0,5,0,6">
+@@ -587,6 +595,17 @@
                  <!-- Tab 3: System & Updates -->
                  <TabItem Header="系统与更新" Style="{StaticResource DarkPinkTabItemStyle}">
                      <StackPanel>
 +                        <StackPanel Orientation="Horizontal">
 +                            <CheckBox x:Name="TapBounceCheck" Content="单击按压回弹" Click="OnOptionToggled" />
-+                            <CheckBox x:Name="TapSoundCheck" Content="单击音效" Margin="20,0,0,0" ToolTip="将 PCM 格式的 click.wav 放在程序旁边，重启替换内置音效。" Click="OnOptionToggled" />
++                            <CheckBox x:Name="TapSoundCheck" Content="单击音效" Margin="20,0,0,0" ToolTip="仅普通点击播放，喝酒和拖动不会触发。" Click="OnOptionToggled" />
 +                        </StackPanel>
++                        <DockPanel Margin="0,3,0,8">
++                            <TextBlock Text="点击声音" Width="86" Style="{StaticResource LabelStyle}" VerticalAlignment="Center" />
++                            <UniformGrid Rows="1" IsEnabled="{Binding ElementName=TapSoundCheck, Path=IsChecked}">
++                                <RadioButton x:Name="DarlingRadio" Content="Darling～" GroupName="TapVoice" Style="{StaticResource SegmentOptionStyle}" Margin="0,0,4,0" ToolTip="可用程序旁的 darling.wav 替换" Click="OnOptionToggled" />
++                                <RadioButton x:Name="PuffRadio" Content="噗叽" GroupName="TapVoice" Style="{StaticResource SegmentOptionStyle}" Margin="4,0,0,0" ToolTip="可用程序旁的 click.wav 替换" Click="OnOptionToggled" />
++                            </UniformGrid>
++                        </DockPanel>
                          <CheckBox x:Name="ClickThroughCheck" Content="完全鼠标穿透模式" Click="OnOptionToggled" />
                          <CheckBox x:Name="HideFullscreenCheck" Content="全屏游戏 / 全屏视频时自动隐藏" Click="OnOptionToggled" />
  
-@@ -617,24 +621,19 @@
+@@ -617,24 +636,19 @@
                          <!-- Version & In-App GitHub Updater -->
                          <Border Background="#1B1B23" CornerRadius="6" Padding="10,8" Margin="0,12,0,0">
                              <StackPanel>
@@ -364,25 +1416,62 @@
          UpdateLiveBpmText();
      }
  
-@@ -193,6 +192,8 @@
+@@ -180,6 +179,8 @@
+ 
+         MusicDanceCheck.IsChecked = _settings.MusicDanceEnabled;
+         BpmSyncCheck.IsChecked = _settings.BpmSyncEnabled;
++        ThirstyBeatCheck.IsChecked = _settings.ThirstyBeatSync;
++        OffsetSlider.Value = _settings.BeatOffsetMs;
+ 
+         AudioAllRadio.IsChecked = !_settings.AudioWhitelistEnabled;
+         AudioWhitelistRadio.IsChecked = _settings.AudioWhitelistEnabled;
+@@ -193,6 +194,10 @@
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
  
          ClickThroughCheck.IsChecked = _settings.ClickThrough;
 +        TapBounceCheck.IsChecked = _settings.TapBounce;
 +        TapSoundCheck.IsChecked = _settings.TapSound;
++        DarlingRadio.IsChecked = _settings.DarlingVoice;
++        PuffRadio.IsChecked = !_settings.DarlingVoice;
          ShakeDropCheck.IsChecked = _settings.ShakeDropEnabled;
          HideFullscreenCheck.IsChecked = _settings.HideOnFullscreen;
          LiveCaptureCheck.IsChecked = _settings.LiveCaptureEnabled;
-@@ -576,6 +577,8 @@
+@@ -558,6 +563,13 @@
+         _onSettingsChanged();
+     }
+ 
++    private void OnMusicSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
++    {
++        if (_initializing) return;
++        _settings.BeatOffsetMs = OffsetSlider.Value;
++        ScheduleDebouncedSave();
++    }
++
+     private void OnOptionToggled(object sender, RoutedEventArgs e)
+     {
+         if (_initializing) return;
+@@ -573,9 +585,13 @@
+         _settings.MultiMonitorCrawlEnabled = MultiMonitorCheck.IsChecked == true;
+         _settings.MusicDanceEnabled = MusicDanceCheck.IsChecked == true;
+         _settings.BpmSyncEnabled = BpmSyncCheck.IsChecked == true;
++        _settings.ThirstyBeatSync = ThirstyBeatCheck.IsChecked == true;
          _settings.ThirstyEventEnabled = ThirstyEventCheck.IsChecked == true;
          _settings.AlwaysHappyDrink = AlwaysHappyDrinkCheck.IsChecked == true;
          _settings.ClickThrough = ClickThroughCheck.IsChecked == true;
 +        _settings.TapBounce = TapBounceCheck.IsChecked == true;
 +        _settings.TapSound = TapSoundCheck.IsChecked == true;
++        _settings.DarlingVoice = DarlingRadio.IsChecked == true;
          _settings.RandomTurnaround = RandomTurnCheck.IsChecked == true;
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
          _settings.ShakeDropEnabled = ShakeDropCheck.IsChecked == true;
-@@ -621,6 +624,7 @@
+@@ -616,11 +632,14 @@
+         _settings.DrinkTier3MinCups = 7;
+         _settings.MusicDanceEnabled = true;
+         _settings.BpmSyncEnabled = true;
++        _settings.ThirstyBeatSync = _settings.DarlingVoice = true;
++        _settings.BeatOffsetMs = 0;
+         _settings.AudioWhitelistEnabled = false;
+         _settings.AudioWhitelistApps = AppSettings.CreateDefaultAudioWhitelist();
          _settings.ThirstyEventEnabled = true;
          _settings.AlwaysHappyDrink = false;
          _settings.ClickThrough = false;
@@ -390,7 +1479,7 @@
          _settings.RandomTurnaround = true;
          _settings.RandomTurnaroundChancePercent = 35.0;
          _settings.ShakeDropEnabled = true;
-@@ -637,97 +641,30 @@
+@@ -637,97 +656,30 @@
          _onSettingsChanged();
      }
  
