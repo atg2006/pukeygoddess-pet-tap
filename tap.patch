@@ -400,7 +400,7 @@
 +    <AssemblyName>pukeygoddess-pet-tap</AssemblyName>
      <RootNamespace>FxePet</RootNamespace>
 -    <Version>1.6.1</Version>
-+    <Version>1.7.3</Version>
++    <Version>1.7.0</Version>
    </PropertyGroup>
  
    <ItemGroup>

@@ -1,6 +1,6 @@
 # pukeygoddess-pet Tap · 非官方交互补丁
 
-基于 [NagasakiS0y0/pukeygoddess-pet @ 6cf2ec2](https://github.com/NagasakiS0y0/pukeygoddess-pet/tree/6cf2ec2)，非官方增强版。源码区仅提供代码差异。[私有 Releases](https://github.com/atg2006/pukeygoddess-pet-tap/releases/latest) 提供 Windows x64 EXE，运行 v1.7.3 需要 .NET 9 Desktop Runtime。先退出旧 Tap 再启动新版。构建含第三方素材，请勿公开转发。
+基于 [NagasakiS0y0/pukeygoddess-pet @ 6cf2ec2](https://github.com/NagasakiS0y0/pukeygoddess-pet/tree/6cf2ec2)，非官方增强版。源码区仅提供代码差异。[私有 Releases](https://github.com/atg2006/pukeygoddess-pet-tap/releases/latest) 提供 Windows x64 EXE，运行 v1.7.0 需要 .NET 9 Desktop Runtime。先退出旧 Tap 再启动新版。构建含第三方素材，请勿公开转发。
 
 - 左键按住压缩，松手回弹。快速点按也完整显示；开始拖动或丢失捕获时取消按压。
 - 普通单击默认播放 Darling，可在设置中切换为噗叽。口渴点击走原有喝酒逻辑，不添加喝酒音效。
@@ -9,7 +9,7 @@
 - v1.6.2：托盘图标注册失败每 2 秒重试，运行中每 30 秒检查。也可右键桌宠 → 恢复托盘图标。
 - 设置 → 系统与更新 → 检查更新：分别对比 Tap 与原版最新正式 Release。仅点击检查时，通过默认安装位置的 Git for Windows 读取本机已有的 GitHub 登录凭据，用于访问 GitHub API 的私有库发布信息，不保存令牌。网络或登录失败时也可直接打开相应发布页。原版的比较基准为 v1.6.1。
 
-## v1.7.3 · 音乐跟拍
+## v1.7.0 · 音乐跟拍
 
 - 设置 → 互动与音乐：打开音乐律动，可分别设置跳舞跟随 BPM、想喝酒时跟拍收缩，以及跟拍偏移。正值提前，负值延后。
 - 想喝酒时按原有 8 帧顺序播放，平滑调速到一拍一轮。每轮结束才微调速度；停歌或关闭跟拍后恢复每秒一轮。右键桌宠 → 让她现在想喝酒，可直接体验。
