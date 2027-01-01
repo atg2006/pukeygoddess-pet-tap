@@ -119,7 +119,7 @@
 +}
 --- a/src/FxePet/Core/AppSettings.cs
 +++ b/src/FxePet/Core/AppSettings.cs
-@@ -19,12 +19,20 @@
+@@ -19,12 +19,22 @@
      public double CrawlSpeedPxPerSec { get; set; } = 135.0;
      public bool RandomCrawlSpeedEnabled { get; set; } = false;
      public bool WriggleCrawlEnabled { get; set; } = false;
@@ -127,7 +127,9 @@
 +    public bool FamuSound { get; set; } = true;
 +    public bool FamuHit { get; set; } = true;
 +    public bool SkiSound { get; set; } = true;
++    public const int MaxFamuCount = 16;
 +    public int FamuLimit { get; set; } = 3;
++    public bool FamuMutations { get; set; } = true;
      public double WriggleAmplitudePercent { get; set; } = 50.0;
      public double WriggleFrequencyHz { get; set; } = 2.0;
      public bool CornerTuckEnabled { get; set; } = true;
@@ -140,7 +142,7 @@
      public bool HideOnFullscreen { get; set; } = true;
      public bool LiveCaptureEnabled { get; set; } = false;
      public bool RandomTurnaround { get; set; } = true;
-@@ -36,6 +44,8 @@
+@@ -36,6 +46,8 @@
      // New event settings
      public bool MusicDanceEnabled { get; set; } = true;
      public bool BpmSyncEnabled { get; set; } = true;
@@ -149,7 +151,7 @@
      public bool AudioWhitelistEnabled { get; set; } = false;
      public List<string> AudioWhitelistApps { get; set; } = CreateDefaultAudioWhitelist();
      public bool ThirstyEventEnabled { get; set; } = true;
-@@ -51,12 +61,12 @@
+@@ -51,12 +63,12 @@
  
      private static readonly string SettingsDir = Path.Combine(
          Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -164,15 +166,15 @@
  
      public static AppSettings Load()
      {
-@@ -124,6 +134,7 @@
+@@ -124,6 +136,7 @@
  
      public void ClampValues()
      {
-+        FamuLimit = Math.Clamp(FamuLimit, 1, 8);
++        FamuLimit = Math.Clamp(FamuLimit, 1, MaxFamuCount);
          PetHeightPx = Math.Clamp(PetHeightPx, 28.0, 260.0);
          CrawlBottomCropPercent = Math.Clamp(CrawlBottomCropPercent, 0.0, 60.0);
          PetBrightnessPercent = Math.Clamp(PetBrightnessPercent, 30.0, 140.0);
-@@ -132,6 +143,7 @@
+@@ -132,6 +145,7 @@
          WriggleAmplitudePercent = Math.Clamp(WriggleAmplitudePercent, 10.0, 100.0);
          WriggleFrequencyHz = Math.Clamp(WriggleFrequencyHz, 0.5, 5.0);
          RandomTurnaroundChancePercent = Math.Clamp(RandomTurnaroundChancePercent, 0.0, 100.0);
@@ -283,15 +285,62 @@
      }
  
      public double GetFrameDurationSec(int frameIndex)
+@@ -153,12 +157,11 @@
+                 frames[i] = crop;
+             }
+ 
+-            // Keep at most ONE decoded event sprite sheet resident in RAM at any time
+-            bool evictedPrevious = _cache.Count > 0;
+-            if (evictedPrevious)
+-            {
+-                _cache.Clear();
+-            }
++            // A toast and the group's dance can be on screen at the same time.
++            // Keep one of each so they don't evict and re-decode one another every frame.
++            bool dance = Array.IndexOf(MusicClipIds, clipId) >= 0;
++            var previous = _cache.Keys.FirstOrDefault(id => (Array.IndexOf(MusicClipIds, id) >= 0) == dance);
++            if (previous != null) _cache.Remove(previous);
+ 
+             var loaded = new LoadedClip(meta, frames);
+             _cache[clipId] = new CachedClipEntry
+@@ -167,10 +170,6 @@
+                 LastUsedSec = nowSec >= 0 ? nowSec : 0.0
+             };
+ 
+-            if (evictedPrevious)
+-            {
+-                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+-            }
+             return loaded;
+         }
+         catch
 --- /dev/null
 +++ b/src/FxePet/Core/FamuGroup.cs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,221 @@
 +using FxePet.Geometry;
 +
 +namespace FxePet.Core;
 +
++[Flags]
++internal enum FamuTraits { Normal = 0, Rainbow = 1, Giant = 2 }
++
 +public sealed partial class PetController
 +{
++    // One draw per newborn, never on the parent, during growth, or on recovery.
++    internal static FamuTraits BirthTraits(int roll) => roll switch
++    {
++        < 75 => FamuTraits.Normal,
++        < 85 => FamuTraits.Rainbow,
++        < 95 => FamuTraits.Giant,
++        _ => FamuTraits.Rainbow | FamuTraits.Giant
++    };
++    private FamuTraits _traits;
++    private double _rainbowSeconds;
++    internal const int RainbowSteps = 48;
++    private double BirthScale => _settings.FamuCrawl && (_traits & FamuTraits.Giant) != 0 ? 1.8 : 1;
++    private int RainbowStep => _settings.FamuCrawl && (_traits & FamuTraits.Rainbow) != 0
++        ? (int)((_leader ?? this)._rainbowSeconds * (RainbowSteps / 3.2)) : -1;
++
 +    private const double DiveStart = 1.48, DiveDuration = .52, HitDuration = 2.65;
 +    private readonly PetController? _leader;
 +    private PetController? _danceGuide;
@@ -318,6 +367,7 @@
 +        _primaryDpiScale = leader._primaryDpiScale;
 +        _elapsedSec = leader._elapsedSec;
 +        TakePosition(parent);
++        _traits = _settings.FamuMutations ? BirthTraits(leader._rng.Next(100)) : FamuTraits.Normal;
 +        _direction = -parent._direction;
 +        _wrigglePhaseRad += Math.PI;
 +        ScheduleNextRandomSpeed(true);
@@ -402,12 +452,14 @@
 +
 +    private void TickGroup(double dt, bool running)
 +    {
++        // All rainbow members share one clock, including while the leader is drinking.
++        if (_settings.FamuCrawl && running) _rainbowSeconds = (_rainbowSeconds + dt) % 3.2;
 +        if (!_settings.FamuCrawl && _companions.Count == 0 && _growthAge < 0)
 +        {
 +            _rollSeconds = 0;
 +            return;
 +        }
-+        int limit = _settings.FamuCrawl && State != PetState.Closing ? Math.Clamp(_settings.FamuLimit, 1, 8) : 1;
++        int limit = _settings.FamuCrawl && State != PetState.Closing ? Math.Clamp(_settings.FamuLimit, 1, AppSettings.MaxFamuCount) : 1;
 +        while (_companions.Count >= limit)
 +        {
 +            int firstLeaving = _companions.FindIndex(p => p._leaving);
@@ -438,6 +490,7 @@
 +            if (survivor >= 0)
 +            {
 +                var next = _companions[survivor];
++                _traits = next._traits;
 +                TakePosition(next);
 +                _growth = next._growth;
 +                _growthAge = next._growthAge;
@@ -487,12 +540,13 @@
 +}
 --- a/src/FxePet/Core/PetController.cs
 +++ b/src/FxePet/Core/PetController.cs
-@@ -35,6 +35,12 @@
+@@ -35,6 +35,13 @@
      public double Opacity { get; init; } = 1.0;
      public double RotationDeg { get; init; }
      public bool FlipHorizontal { get; init; }
 +    public bool Famu { get; init; }
 +    public bool FamuMoving { get; init; }
++    public int RainbowStep { get; init; } = -1;
 +    public double HitFlash { get; init; }
 +    public double Burrow { get; init; }
 +    public double Growth { get; init; } = 1;
@@ -500,7 +554,7 @@
      public double SquashX { get; init; } = 1.0;
      public double SquashY { get; init; } = 1.0;
      public ConvexCornerMask? CornerMask { get; init; }
-@@ -46,7 +52,7 @@
+@@ -46,7 +53,7 @@
      public bool Visible { get; init; }
  }
  
@@ -509,7 +563,7 @@
  {
      public const double CrawlSpriteAspectRatio = 496.0 / 374.0;
      public const double EventStandingHeightMultiplier = 1.65;
-@@ -61,12 +67,13 @@
+@@ -61,12 +68,13 @@
  
      // Background desktop/audio polling snapshots (keeps WPF UI thread 100% non-blocking!)
      private readonly CancellationTokenSource _bgCts = new();
@@ -524,7 +578,7 @@
      private volatile bool _bgMusicEnabled;
      private volatile bool _bgWhitelistEnabled;
      private volatile string[] _bgWhitelistCopy = Array.Empty<string>();
-@@ -74,7 +81,7 @@
+@@ -74,7 +82,7 @@
      private List<TrackedWindow>? _pendingWindows;
      private List<PixelRect>? _pendingWorkAreas;
      private bool _pendingFullscreenHidden;
@@ -533,7 +587,7 @@
      private double _primaryDpiScale = 1.0;
      private double _targetDpiRatio = 1.0;
      private double _visualDpiRatio = 1.0;
-@@ -126,6 +133,8 @@
+@@ -126,6 +134,8 @@
      private string? _activeClipId;
      private int _clipFrameIndex;
      private double _clipFrameAccumSec;
@@ -542,7 +596,7 @@
      private bool _clipLoops;
      private double _clipEndHoldSec;
      private double _clipEndHoldAccumSec;
-@@ -134,6 +143,11 @@
+@@ -134,6 +144,11 @@
      // Music dancing state
      private bool _isMusicPlaying;
      private double _nextMusicClipSwitchSec;
@@ -554,16 +608,19 @@
      private double _lastCacheEvictSec;
      private string? _activeAudioSourceName;
  
-@@ -177,7 +191,7 @@
+@@ -175,9 +190,9 @@
+     public BeatSnapshot LatestBeatSnapshot { get; private set; }
+     public string? ActiveAudioSourceName => _activeAudioSourceName;
  
-     public double CrawlHeight => _settings.PetHeightPx * _visualDpiRatio;
+-    public double CrawlHeight => _settings.PetHeightPx * _visualDpiRatio;
++    public double CrawlHeight => _settings.PetHeightPx * _visualDpiRatio * BirthScale;
      public double VisibleCrawlHeight => CrawlHeight * (1.0 - _settings.CrawlBottomCropPercent / 100.0);
 -    public double CrawlWidth => CrawlHeight * CrawlSpriteAspectRatio;
 +    public double CrawlWidth => CrawlHeight * (_settings.FamuCrawl ? 276.0 / 252 : CrawlSpriteAspectRatio);
      public double EventStandingHeight => CrawlHeight * EventStandingHeightMultiplier;
  
      public PetController(
-@@ -226,7 +240,9 @@
+@@ -226,7 +241,9 @@
      public void Dispose()
      {
          _bgCts.Cancel();
@@ -574,7 +631,7 @@
          _bgCts.Dispose();
      }
  
-@@ -236,6 +252,7 @@
+@@ -236,6 +253,7 @@
          _bgMultiMonitor = _settings.MultiMonitorCrawlEnabled;
          _bgForegroundOnly = _settings.BoundaryMode == CrawlBoundaryMode.ForegroundWindowAndScreen;
          _bgHideFullscreen = _settings.HideOnFullscreen;
@@ -582,7 +639,7 @@
          _bgMusicEnabled = _settings.MusicDanceEnabled;
          _bgWhitelistEnabled = _settings.AudioWhitelistEnabled;
          var wl = _settings.AudioWhitelistApps;
-@@ -273,23 +290,29 @@
+@@ -273,23 +291,29 @@
          var token = _bgCts.Token;
          var sw = System.Diagnostics.Stopwatch.StartNew();
          double lastAudioPollSec = -10.0;
@@ -621,7 +678,7 @@
                  }
  
                  var workAreas = new List<PixelRect>(allMonitors.Length);
-@@ -366,7 +389,8 @@
+@@ -366,7 +390,8 @@
                  // Ignore transient Win32/COM errors
              }
  
@@ -631,7 +688,7 @@
          }
      }
  
-@@ -406,6 +430,7 @@
+@@ -406,6 +431,7 @@
          _pendingThirstyOnFloor = false;
          _thirstyStartSec = _elapsedSec;
          StartClipState(PetState.Thirsty, "thirsty", loop: true);
@@ -639,7 +696,7 @@
          StateChanged?.Invoke();
      }
  
-@@ -426,8 +451,90 @@
+@@ -426,8 +452,90 @@
          StateChanged?.Invoke();
      }
  
@@ -730,7 +787,7 @@
          if (State == PetState.Thirsty)
          {
              TriggerDrinkTogether();
-@@ -466,7 +573,8 @@
+@@ -466,7 +574,8 @@
  
      public void BeginDrag(double cursorX, double cursorY)
      {
@@ -740,7 +797,7 @@
  
          ExitClipStateTo(PetState.Dragging);
          _attachedHwnd = IntPtr.Zero;
-@@ -511,12 +619,33 @@
+@@ -511,12 +620,33 @@
          UpdateActiveMonitorForPosition(cursorX, cursorY);
      }
  
@@ -775,7 +832,7 @@
  
          // Compute punchy release throw velocity from recent ~68ms drag samples
          double throwVx = 0;
-@@ -559,12 +688,8 @@
+@@ -559,12 +689,8 @@
              ignoreWindowFloorsSec: isFlickThrow ? 0.22 : 0.0);
      }
  
@@ -790,7 +847,7 @@
          SyncBackgroundConfig();
  
          // Consume latest off-thread desktop scan snapshot without ever blocking the UI thread!
-@@ -587,10 +712,10 @@
+@@ -587,10 +713,10 @@
              lock (_bgSync) { sessionStatus = _latestAudioStatus; }
  
              bool musicActive = sessionStatus.IsAudioActive;
@@ -802,7 +859,7 @@
          }
          else
          {
-@@ -611,15 +736,29 @@
+@@ -611,15 +737,29 @@
              _pendingThirstyOnFloor = true;
          }
  
@@ -833,7 +890,7 @@
              }
              else
              {
-@@ -644,8 +783,8 @@
+@@ -644,8 +784,8 @@
              switch (State)
              {
                  case PetState.Crawling:
@@ -844,7 +901,7 @@
                      break;
                  case PetState.Falling:
                      TickFalling(dt);
-@@ -671,8 +810,10 @@
+@@ -671,8 +811,10 @@
              }
          }
  
@@ -856,7 +913,7 @@
          {
              _squashX += (1.0 - _squashX) * Math.Min(1.0, dt * 12.0);
              _squashY += (1.0 - _squashY) * Math.Min(1.0, dt * 12.0);
-@@ -713,6 +854,9 @@
+@@ -713,6 +855,9 @@
              ? Math.Clamp(_settings.CrawlBottomCropPercent / 100.0, 0.0, 0.60)
              : 0.0;
  
@@ -866,13 +923,14 @@
          return new PetRenderSnapshot
          {
              AnchorX = _renderAnchorX,
-@@ -725,8 +869,14 @@
+@@ -725,8 +870,15 @@
              Opacity = Math.Clamp(_settings.PetOpacityPercent / 100.0, 0.15, 1.0),
              RotationDeg = _visualRotationDeg,
              FlipHorizontal = flipH,
 -            SquashX = _squashX,
 -            SquashY = _squashY,
 +            Famu = famu,
++            RainbowStep = RainbowStep,
 +            FamuMoving = famu && State == PetState.Crawling && _famuMoved && !_leaving,
 +            Companions = _companions.Count > 0 ? _companions : null,
 +            Growth = _growth,
@@ -883,7 +941,7 @@
              CornerMask = _activeCornerMask,
              ActiveClipId = _activeClipId,
              FrameIndex = _activeClipId != null ? _clipFrameIndex : _crawlFrameIndex,
-@@ -737,6 +887,31 @@
+@@ -737,6 +889,31 @@
          };
      }
  
@@ -915,7 +973,7 @@
      private void TickActiveClip(double dt)
      {
          if (_activeClipId == null) return;
-@@ -747,12 +922,10 @@
+@@ -747,12 +924,10 @@
              return;
          }
  
@@ -932,7 +990,7 @@
              return;
          }
  
-@@ -767,7 +940,7 @@
+@@ -767,7 +942,7 @@
              return;
          }
  
@@ -941,7 +999,7 @@
          double frameDur = clip.GetFrameDurationSec(_clipFrameIndex);
          while (_clipFrameAccumSec >= frameDur)
          {
-@@ -779,6 +952,7 @@
+@@ -779,6 +954,7 @@
                  if (_clipLoops)
                  {
                      _clipFrameIndex = 0;
@@ -949,7 +1007,7 @@
                  }
                  else
                  {
-@@ -866,11 +1040,18 @@
+@@ -866,11 +1042,18 @@
  
      private void EnterMusicDancing()
      {
@@ -969,7 +1027,7 @@
      }
  
      private void TickMusicDancing(double dt)
-@@ -896,20 +1077,15 @@
+@@ -896,20 +1079,15 @@
              return;
          }
  
@@ -993,7 +1051,7 @@
          {
              ScheduleNextThirsty();
              if (_settings.MusicDanceEnabled && _isMusicPlaying)
-@@ -947,6 +1123,9 @@
+@@ -947,6 +1125,9 @@
          double targetRotationDeg = 0.0)
      {
          State = newState;
@@ -1003,7 +1061,7 @@
          _activeClipId = clipId;
          _clipFrameIndex = 0;
          _clipFrameAccumSec = 0;
-@@ -1052,9 +1231,6 @@
+@@ -1052,9 +1233,6 @@
  
          _fullscreenHidden = _settings.HideOnFullscreen && fsHidden;
  
@@ -1013,7 +1071,7 @@
          bool wasAttachedToWindow = IsStandingOnEdgeState() && _attachedHwnd != IntPtr.Zero;
          IntPtr prevHwnd = _attachedHwnd;
          EdgeKind prevEdgeKind = _attachedEdgeKind;
-@@ -1070,7 +1246,7 @@
+@@ -1070,7 +1248,7 @@
              _lastContourGapThreshold = gapThreshold;
          }
  
@@ -1022,7 +1080,7 @@
              return;
  
          if (!contourChanged && _currentLoop != null && _currentSegment != null && State != PetState.Dizzy)
-@@ -1190,7 +1366,7 @@
+@@ -1190,7 +1368,7 @@
          if (_currentLoop == null || _currentLoop.TotalLength <= 1e-3)
              return;
  
@@ -1031,7 +1089,7 @@
          {
              ScheduleNextRandomTurn();
              double chance = Math.Clamp(_settings.RandomTurnaroundChancePercent, 0.0, 100.0);
-@@ -1220,7 +1396,7 @@
+@@ -1220,7 +1398,7 @@
  
          // Inchworm / wriggle crawl deformation (frequency decoupled from crawl speed)
          double speedMultiplier = 1.0;
@@ -1040,7 +1098,7 @@
          {
              double amp = Math.Clamp(_settings.WriggleAmplitudePercent / 100.0, 0.10, 1.0);
              double wriggleHz = Math.Clamp(_settings.WriggleFrequencyHz, 0.5, 5.0);
-@@ -1235,7 +1411,10 @@
+@@ -1235,7 +1413,10 @@
              speedMultiplier = 1.0 + (0.42 * amp) * Math.Cos(_wrigglePhaseRad);
          }
  
@@ -1051,7 +1109,7 @@
          double nextDist = _currentLoop.WrapDistance(_loopDistance + step);
  
          // Concave corner smooth early-turn check so she doesn't bury her face inside an inner corner wall
-@@ -1279,7 +1458,8 @@
+@@ -1279,7 +1460,8 @@
          _anchorX = x;
          _anchorY = y;
          _targetRotationDeg = newSeg.RotationDegrees;
@@ -1071,7 +1129,7 @@
 +    <AssemblyName>pukeygoddess-pet-tap</AssemblyName>
      <RootNamespace>FxePet</RootNamespace>
 -    <Version>1.6.1</Version>
-+    <Version>1.8.0</Version>
++    <Version>1.8.1</Version>
    </PropertyGroup>
  
    <ItemGroup>
@@ -2291,7 +2349,14 @@
  
 --- a/src/FxePet/UI/PetCanvas.cs
 +++ b/src/FxePet/UI/PetCanvas.cs
-@@ -14,7 +14,10 @@
+@@ -1,4 +1,6 @@
+ using FxePet.Core;
++using System.Buffers;
++using System.Runtime.CompilerServices;
+ using System.Windows;
+ using System.Windows.Media;
+ using System.Windows.Media.Imaging;
+@@ -14,7 +16,10 @@
  /// </summary>
  public static class PetSpriteRenderer
  {
@@ -2303,7 +2368,7 @@
      private static readonly SolidColorBrush StarFillBrush = CreateFrozenBrush(Color.FromRgb(255, 224, 92));
      private static readonly SolidColorBrush StarAltBrush = CreateFrozenBrush(Color.FromRgb(255, 168, 196));
      private static readonly SolidColorBrush DimBlackBrush = CreateFrozenBrush(Color.FromRgb(0, 0, 0));
-@@ -23,14 +26,14 @@
+@@ -23,14 +28,14 @@
      private static readonly Pen InkOutlinePen = CreateFrozenPen(Color.FromRgb(26, 18, 22), 1.6);
      private static readonly Pen OrbitPen = CreateFrozenPen(Color.FromArgb(150, 255, 232, 130), 1.4, dashed: true);
  
@@ -2320,17 +2385,78 @@
              bmp.CacheOption = BitmapCacheOption.OnLoad;
              bmp.EndInit();
              bmp.Freeze();
-@@ -50,7 +53,8 @@
-             }
-         }
+@@ -39,18 +44,60 @@
+         return frames;
+     }
  
+-    public static BitmapSource? ResolveFrame(PetRenderSnapshot snap, ClipLibrary? clipLibrary)
+-    {
+-        if (snap.ActiveClipId != null && clipLibrary != null)
+-        {
+-            var clip = clipLibrary.GetClip(snap.ActiveClipId);
+-            if (clip != null && clip.Frames.Length > 0)
++    // Desktop and capture draw on the same dispatcher. Keep one mutable color
++    // surface per source frame, released along with its sprite sheet.
++    private static readonly ConditionalWeakTable<BitmapSource, RainbowFrame> RainbowFrames = new();
++
++    private sealed class RainbowFrame
++    {
++        private readonly BitmapSource _source;
++        private readonly WriteableBitmap _output;
++        private int _step = -1;
++
++        public RainbowFrame(BitmapSource source)
++        {
++            _source = source.Format == PixelFormats.Bgra32 ? source :
++                new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
++            _output = new WriteableBitmap(source.PixelWidth, source.PixelHeight, 96, 96, PixelFormats.Bgra32, null);
++        }
++
++        public BitmapSource At(int step)
++        {
++            if (_step == step) return _output;
++            int w = _source.PixelWidth, h = _source.PixelHeight, size = w * h * 4;
++            byte[] data = ArrayPool<byte>.Shared.Rent(size);
++            try
+             {
+-                return clip.Frames[Math.Clamp(snap.FrameIndex, 0, clip.Frames.Length - 1)];
++                _source.CopyPixels(data, w * 4, 0);
++                // Rotate the pink pigment, not the ink, white horn, or alpha channel.
++                int phase = step * 1536 / PetController.RainbowSteps;
++                static int Channel(int p) => Math.Clamp(Math.Abs(p % 1536 - 768) - 256, 0, 256);
++                int r = Channel(phase), g = Channel(phase + 1024), b = Channel(phase + 512);
++                for (int i = 0; i < size; i += 4)
++                {
++                    int red = data[i+2], green = data[i+1], blue = data[i];
++                    if (data[i+3] == 0 || red < 64 || red <= blue || red - green < 12) continue;
++                    int span = Math.Min(red, (red - green) * 9 / 8);
++                    int low = red - span;
++                    data[i]   = (byte)(low + ((span * b) >> 8));
++                    data[i+1] = (byte)(low + ((span * g) >> 8));
++                    data[i+2] = (byte)(low + ((span * r) >> 8));
++                }
++                _output.WritePixels(new Int32Rect(0, 0, w, h), data, w * 4, 0);
++                _step = step;
++                return _output;
+             }
+-        }
+-
 -        return CrawlFrames[Math.Clamp(snap.FrameIndex, 0, CrawlFrames.Length - 1)];
-+        var frames = snap.Famu ? FamuFrames.Value : CrawlFrames;
-+        return frames[Math.Clamp(snap.FrameIndex, 0, frames.Length - 1)];
++            finally { ArrayPool<byte>.Shared.Return(data); }
++        }
++    }
++
++    public static BitmapSource ResolveFrame(PetRenderSnapshot snap, ClipLibrary? clipLibrary)
++    {
++        var frames = snap.ActiveClipId != null ? clipLibrary?.GetClip(snap.ActiveClipId)?.Frames : null;
++        if (frames == null || frames.Length == 0) frames = snap.Famu ? FamuFrames.Value : CrawlFrames;
++        var source = frames[Math.Clamp(snap.FrameIndex, 0, frames.Length - 1)];
++        return snap.RainbowStep < 0 ? source :
++            RainbowFrames.GetValue(source, static f => new RainbowFrame(f)).At(snap.RainbowStep);
      }
  
      /// <summary>
-@@ -116,6 +120,12 @@
+@@ -116,6 +163,12 @@
          double sy = snapshot.SquashY;
          dc.PushTransform(new ScaleTransform(sx, sy, 0, 0));
  
@@ -2343,7 +2469,7 @@
          // Stable invisible clickable envelope while waiting to drink (drawn OUTSIDE PushOpacity so low opacity
          // never drops alpha=2 below hit-test threshold; disabled on LiveCaptureWindow to keep OBS capture pure).
          if (expandThirstyHitbox && snapshot.State == PetState.Thirsty)
-@@ -142,7 +152,10 @@
+@@ -142,7 +195,10 @@
              double effectiveCrop = Math.Max(cropRatio, 0.01);
              double visH = Math.Max(1.0, h * (1.0 - effectiveCrop));
              double topY = -visH + seatPx;
@@ -2355,7 +2481,7 @@
              dc.PushClip(new RectangleGeometry(new Rect(-w * 0.5, topY, w, visH)));
              DrawImageWithBrightness(dc, frame, drawRect, snapshot.Brightness);
              dc.Pop();
-@@ -170,6 +183,22 @@
+@@ -170,6 +226,22 @@
          }
  
          dc.Pop(); // Scale
@@ -2378,7 +2504,18 @@
          dc.Pop(); // Rotate
          dc.Pop(); // Translate
  
-@@ -319,7 +348,7 @@
+@@ -196,7 +268,9 @@
+             return;
+ 
+         var mask = new ImageBrush(frame) { Stretch = Stretch.Fill };
+-        mask.Freeze();
++        // Freezing an ImageBrush also freezes its source. Rainbow frames need
++        // to remain writable for the next hue, including at custom brightness.
++        if (frame.IsFrozen) mask.Freeze();
+ 
+         if (brightness < 1.0)
+         {
+@@ -319,7 +393,7 @@
  
      public PetCanvas()
      {
@@ -2387,11 +2524,11 @@
          RenderOptions.SetEdgeMode(this, EdgeMode.Unspecified);
      }
  
-@@ -355,6 +384,7 @@
+@@ -355,6 +429,7 @@
      {
          if (b == null) return true;
          if (a.Visible != b.Visible ||
-+            a.Famu != b.Famu || a.HitFlash != b.HitFlash || a.Burrow != b.Burrow ||
++            a.Famu != b.Famu || a.RainbowStep != b.RainbowStep || a.HitFlash != b.HitFlash || a.Burrow != b.Burrow ||
              a.FrameIndex != b.FrameIndex ||
              a.ActiveClipId != b.ActiveClipId ||
              a.FlipHorizontal != b.FlipHorizontal ||
@@ -2782,7 +2919,7 @@
 +        if (!_wasMoving)
 +        {
 +            _wasMoving = true;
-+            _nextCall = Math.Max(_nextCall, now + (_host == null ? .35 : .22 + (_owner % 8) * .137));
++            _nextCall = Math.Max(_nextCall, now + (_host == null ? .35 : .22 + (_owner % AppSettings.MaxFamuCount) * .137));
 +        }
 +        if (now < _nextCall || _mouseDown) return;
 +        _nextCall = now + 3.05 + (_owner % 7) * .085;
@@ -2833,7 +2970,7 @@
                  <Button Content="完成" DockPanel.Dock="Right" Background="#D96B8C" BorderBrush="#F08AA9" Click="OnCloseClick" />
              </DockPanel>
  
-@@ -427,15 +428,30 @@
+@@ -427,15 +428,32 @@
                                  <ColumnDefinition Width="Auto" />
                                  <ColumnDefinition Width="*" />
                                  <ColumnDefinition Width="*" />
@@ -2859,14 +2996,16 @@
 +                                <CheckBox x:Name="SkiCheck" Content="受击喊 ski" IsEnabled="{Binding ElementName=FamuHitCheck,Path=IsChecked}" Click="OnOptionToggled" />
 +                            </UniformGrid>
 +                            <DockPanel Margin="0,5,0,1">
-+                                <controls:NumericStepper x:Name="FamuLimitStepper" DockPanel.Dock="Right" Minimum="1" Maximum="8" Step="1" Suffix="只" ValueChanged="OnFamuLimitChanged" />
++                                <controls:NumericStepper x:Name="FamuLimitStepper" DockPanel.Dock="Right" Minimum="1" Maximum="16" Step="1" Suffix="只" ValueChanged="OnFamuLimitChanged" />
 +                                <TextBlock Text="法姆上限（1 只时不分裂）" Style="{StaticResource LabelStyle}" VerticalAlignment="Center" />
 +                            </DockPanel>
++                            <CheckBox x:Name="FamuMutationsCheck" Content="分裂时随机突变" Margin="0,5,0,0" Click="OnOptionToggled"
++                                      ToolTip="仅影响新生法姆：异色 10%、巨大 10%、异色巨大 5%。异色循环变色，巨大为普通的 1.8 倍。" />
 +                        </StackPanel>
  
                          <!-- Wriggle Amplitude & Frequency -->
                          <StackPanel x:Name="WriggleAmpPanel" Margin="0,0,0,8">
-@@ -511,8 +527,16 @@
+@@ -511,8 +529,16 @@
                              </DockPanel>
                          </Border>
  
@@ -2885,7 +3024,7 @@
  
                          <!-- Audio Source Filter Mode -->
                          <Grid Margin="0,5,0,6">
-@@ -587,7 +611,18 @@
+@@ -587,7 +613,18 @@
                  <!-- Tab 3: System & Updates -->
                  <TabItem Header="系统与更新" Style="{StaticResource DarkPinkTabItemStyle}">
                      <StackPanel>
@@ -2905,7 +3044,7 @@
                          <CheckBox x:Name="HideFullscreenCheck" Content="全屏游戏 / 全屏视频时自动隐藏" Click="OnOptionToggled" />
  
                          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-@@ -617,24 +652,19 @@
+@@ -617,24 +654,19 @@
                          <!-- Version & In-App GitHub Updater -->
                          <Border Background="#1B1B23" CornerRadius="6" Padding="10,8" Margin="0,12,0,0">
                              <StackPanel>
@@ -2961,7 +3100,7 @@
          UpdateLiveBpmText();
      }
  
-@@ -153,14 +152,19 @@
+@@ -153,14 +152,20 @@
          SpeedStepper.SetValueSilently(_settings.CrawlSpeedPxPerSec);
          RandomSpeedCheck.IsChecked = _settings.RandomCrawlSpeedEnabled;
  
@@ -2974,6 +3113,7 @@
 +        FamuHitCheck.IsChecked = _settings.FamuHit;
 +        SkiCheck.IsChecked = _settings.SkiSound;
 +        FamuLimitStepper.SetValueSilently(_settings.FamuLimit);
++        FamuMutationsCheck.IsChecked = _settings.FamuMutations;
  
          WriggleAmpSlider.Value = _settings.WriggleAmplitudePercent;
          WriggleAmpStepper.SetValueSilently(_settings.WriggleAmplitudePercent);
@@ -2984,7 +3124,7 @@
  
          BoundaryAllRadio.IsChecked = _settings.BoundaryMode == CrawlBoundaryMode.AllWindowsOuterEmpty;
          BoundaryFocusRadio.IsChecked = _settings.BoundaryMode == CrawlBoundaryMode.ForegroundWindowAndScreen;
-@@ -180,6 +184,8 @@
+@@ -180,6 +185,8 @@
  
          MusicDanceCheck.IsChecked = _settings.MusicDanceEnabled;
          BpmSyncCheck.IsChecked = _settings.BpmSyncEnabled;
@@ -2993,7 +3133,7 @@
  
          AudioAllRadio.IsChecked = !_settings.AudioWhitelistEnabled;
          AudioWhitelistRadio.IsChecked = _settings.AudioWhitelistEnabled;
-@@ -193,6 +199,10 @@
+@@ -193,6 +200,10 @@
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
  
          ClickThroughCheck.IsChecked = _settings.ClickThrough;
@@ -3004,7 +3144,7 @@
          ShakeDropCheck.IsChecked = _settings.ShakeDropEnabled;
          HideFullscreenCheck.IsChecked = _settings.HideOnFullscreen;
          LiveCaptureCheck.IsChecked = _settings.LiveCaptureEnabled;
-@@ -487,6 +497,7 @@
+@@ -487,6 +498,7 @@
          BrightnessStepper.CommitPendingEdit();
          OpacityStepper.CommitPendingEdit();
          SpeedStepper.CommitPendingEdit();
@@ -3012,14 +3152,14 @@
          WriggleAmpStepper.CommitPendingEdit();
          WriggleFreqStepper.CommitPendingEdit();
          ThirstyStepper.CommitPendingEdit();
-@@ -546,11 +557,25 @@
+@@ -546,11 +558,25 @@
          }
      }
  
 +    private void OnFamuLimitChanged(object? sender, double value)
 +    {
 +        if (_initializing) return;
-+        _settings.FamuLimit = Math.Clamp((int)Math.Round(value), 1, 8);
++        _settings.FamuLimit = Math.Clamp((int)Math.Round(value), 1, AppSettings.MaxFamuCount);
 +        ScheduleDebouncedSave();
 +    }
 +
@@ -3040,7 +3180,7 @@
          _settings.BoundaryMode = BoundaryFocusRadio.IsChecked == true
              ? CrawlBoundaryMode.ForegroundWindowAndScreen
              : CrawlBoundaryMode.AllWindowsOuterEmpty;
-@@ -558,6 +583,13 @@
+@@ -558,6 +584,13 @@
          _onSettingsChanged();
      }
  
@@ -3054,7 +3194,7 @@
      private void OnOptionToggled(object sender, RoutedEventArgs e)
      {
          if (_initializing) return;
-@@ -573,9 +605,16 @@
+@@ -573,9 +606,17 @@
          _settings.MultiMonitorCrawlEnabled = MultiMonitorCheck.IsChecked == true;
          _settings.MusicDanceEnabled = MusicDanceCheck.IsChecked == true;
          _settings.BpmSyncEnabled = BpmSyncCheck.IsChecked == true;
@@ -3066,22 +3206,24 @@
 +        _settings.TapSound = TapSoundCheck.IsChecked == true;
 +        _settings.FamuSound = FamuSoundCheck.IsChecked == true;
 +        _settings.FamuHit = FamuHitCheck.IsChecked == true;
++        _settings.FamuMutations = FamuMutationsCheck.IsChecked == true;
 +        _settings.SkiSound = SkiCheck.IsChecked == true;
 +        _settings.DarlingVoice = DarlingRadio.IsChecked == true;
          _settings.RandomTurnaround = RandomTurnCheck.IsChecked == true;
          RandomTurnPanel.Visibility = _settings.RandomTurnaround ? Visibility.Visible : Visibility.Collapsed;
          _settings.ShakeDropEnabled = ShakeDropCheck.IsChecked == true;
-@@ -605,6 +644,9 @@
+@@ -605,6 +646,10 @@
          _settings.CrawlSpeedPxPerSec = 135.0;
          _settings.RandomCrawlSpeedEnabled = false;
          _settings.WriggleCrawlEnabled = false;
 +        _settings.FamuCrawl = false;
 +        _settings.FamuSound = _settings.FamuHit = _settings.SkiSound = true;
 +        _settings.FamuLimit = 3;
++        _settings.FamuMutations = true;
          _settings.WriggleAmplitudePercent = 50.0;
          _settings.WriggleFrequencyHz = 2.0;
          _settings.CornerTuckEnabled = true;
-@@ -616,11 +658,14 @@
+@@ -616,11 +661,14 @@
          _settings.DrinkTier3MinCups = 7;
          _settings.MusicDanceEnabled = true;
          _settings.BpmSyncEnabled = true;
@@ -3096,7 +3238,7 @@
          _settings.RandomTurnaround = true;
          _settings.RandomTurnaroundChancePercent = 35.0;
          _settings.ShakeDropEnabled = true;
-@@ -637,98 +682,33 @@
+@@ -637,98 +685,33 @@
          _onSettingsChanged();
      }
  

@@ -1,6 +1,6 @@
 # pukeygoddess-pet Tap · 非官方交互补丁
 
-基于 [NagasakiS0y0/pukeygoddess-pet @ 6cf2ec2](https://github.com/NagasakiS0y0/pukeygoddess-pet/tree/6cf2ec2)，非官方增强版。源码区仅提供代码差异。[私有 Releases](https://github.com/atg2006/pukeygoddess-pet-tap/releases/latest) 提供 Windows x64 EXE，运行 v1.8.0 需要 .NET 9 Desktop Runtime。先退出旧 Tap 再启动新版。构建含第三方素材，请勿公开转发。
+基于 [NagasakiS0y0/pukeygoddess-pet @ 6cf2ec2](https://github.com/NagasakiS0y0/pukeygoddess-pet/tree/6cf2ec2)，非官方增强版。源码区仅提供代码差异。[私有 Releases](https://github.com/atg2006/pukeygoddess-pet-tap/releases/latest) 提供 Windows x64 EXE，运行 v1.8.1 需要 .NET 9 Desktop Runtime。先退出旧 Tap 再启动新版。构建含第三方素材，请勿公开转发。
 
 - 左键按住压缩，松手回弹。快速点按也完整显示；开始拖动或丢失捕获时取消按压。
 - 普通单击默认播放 Darling，可在设置中切换为噗叽。共饮仍走原有逻辑；喝酒动画中也能轻点发声，不重复记酒。
@@ -9,9 +9,15 @@
 - v1.6.2：托盘图标注册失败每 2 秒重试，运行中每 30 秒检查。也可右键桌宠 → 恢复托盘图标。
 - 设置 → 系统与更新 → 检查更新：分别对比 Tap 与原版最新正式 Release。仅点击检查时，通过默认安装位置的 Git for Windows 读取本机已有的 GitHub 登录凭据，用于访问 GitHub API 的私有库发布信息，不保存令牌。网络或登录失败时也可直接打开相应发布页。原版的比较基准为 v1.6.1。
 
-## v1.8.0 · 法姆冲锋
+## v1.8.1 · 法姆突变与 16 只上限
 
-设置 → 外观与爬行 → 法姆冲锋。每 6 秒爬行时间有 50% 概率长大，约 4 秒后分裂。数量上限默认 3，可设为 1～8；设为 1 关闭分裂。点击攻击会让目标缩小掉头，多只时受击者钻地，最后一只会恢复。
+- 设置 → 外观与爬行 → 法姆冲锋：数量上限可调至 16 只（含主宠），保留旧设置。
+- “分裂时随机突变”默认开启。新生法姆独立抽取：普通 75%、异色 10%、巨大 10%、异色巨大 5%。异色每 3.2 秒循环变色，巨大体型为普通的 1.8 倍。关闭仅影响后续出生的法姆。
+- 受击恢复、同步跳舞和接替主宠时都保留天生特征。共饮和群舞分别缓存，减少反复加载。
+
+## 法姆冲锋
+
+设置 → 外观与爬行 → 法姆冲锋。每 6 秒爬行时间有 50% 概率长大，约 4 秒后分裂。数量上限默认 3，可设为 1～16；设为 1 关闭分裂。点击攻击会让目标缩小掉头，多只时受击者钻地，最后一只会恢复。
 
 - 多只可以一起跟随音乐跳舞。移动喊声错开且允许重叠，点击某只只打断它的移动声。移动喊声、攻击、受击喊 ski 分别可关。
 - 改进单击、拖动和攻击后恢复，减少重复扫描和窗口层级变动。
@@ -26,7 +32,7 @@
 
 ## 应用补丁
 
-在 Windows 上准备 Git 和 .NET 10 SDK。自行取得有权使用的上游源码和所需资源。v1.8.0 的代码补丁不含素材。编译前请在 `src/FxePet/` 准备有权使用的 `famu.wav`、`ski.wav`（PCM WAV）和 `Assets/famu_0.png` 到 `Assets/famu_2.png` 三张对齐的透明图。若仅运行，请直接下载 Release 中的 EXE 或 ZIP。
+在 Windows 上准备 Git 和 .NET 10 SDK。自行取得有权使用的上游源码和所需资源。v1.8.1 的代码补丁不含素材。编译前请在 `src/FxePet/` 准备有权使用的 `famu.wav`、`ski.wav`（PCM WAV）和 `Assets/famu_0.png` 到 `Assets/famu_2.png` 三张对齐的透明图。若仅运行，请直接下载 Release 中的 EXE 或 ZIP。
 
 在对应上游版本的源码根目录放入 `tap.patch`，执行：
 
